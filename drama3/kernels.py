@@ -92,7 +92,7 @@ extern "C" __global__ void __launch_bounds__(1024) resolve_experts(const long lo
                                                                    int* at, int* pending, int count, int* clock,
                                                                    int* budget, int* plan, int* reads, int* step,
                                                                    const float* share, double half_life, int cpu,
-                                                                   double admit, const int* hot, int tiered, int* l2_uses) {
+                                                                   double admit, const int* hot, int tiered, int* l2_reads) {
   __shared__ int slot_of[32], fill[32], best_index[32], cold_flag[32];
   __shared__ float best_value[32], uses[32];
   __shared__ int now;
@@ -115,11 +115,11 @@ extern "C" __global__ void __launch_bounds__(1024) resolve_experts(const long lo
     slot_of[threadIdx.x] = slot >= 0 ? slot : -1;
     // 3: a CPU expert that may reserve a slot, 4: a missed expert not yet given to the GPU or the CPU
     if (slot >= 0) fill[threadIdx.x] = 0;
-    else if (tiered && hot[(int)ids[threadIdx.x]] < 0) fill[threadIdx.x] = cpu ? 4 : 2;  // cold: host, never an inline fill
-    else fill[threadIdx.x] = !cpu ? 1 : slot == -1 ? 4 : 2;
-    cold_flag[threadIdx.x] = tiered && slot < 0 && hot[(int)ids[threadIdx.x]] < 0;
-    // the store's own L2 meter: an L1 miss that the arena can answer is an L2 read
-    if (tiered && slot < 0 && hot[(int)ids[threadIdx.x]] >= 0) atomicAdd(l2_uses + key, 1);
+    else if (tiered && slot == -1 && hot[(int)ids[threadIdx.x]] < 0) fill[threadIdx.x] = cpu ? 4 : 2;  // cold: host, never an inline fill
+    else if (!cpu) fill[threadIdx.x] = 1;
+    else fill[threadIdx.x] = slot == -1 ? 4 : 2;
+    // the store's own L2 meter: an L1 miss the arena can answer is an L2 read (the table is per layer, indexed by id)
+    if (tiered && slot < 0 && hot[(int)ids[threadIdx.x]] >= 0) atomicAdd(l2_reads + (int)ids[threadIdx.x], 1);
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -640,14 +640,16 @@ def _dummy(device):
 
 
 def resolve(ids, layer, layers, num_experts, half_life, cpu, admit, table, owner, score, at, pending, clock, budget, reads, step,
-            share, hot=None):
+            share, hot=None, l2_reads=None):
     """plan [k, 2] int32 for the row's experts `ids` [k] (int64) of `layer`; see resolve_experts.
-    `hot`: the layer's pinned-RAM-arena table (int32 [num_experts]) when the store is tiered; None otherwise."""
+    `hot`: the layer's pinned-RAM-arena table (int32 [num_experts]) when the store is tiered; None otherwise.
+    `l2_reads`: the store's [layers * num_experts] L2-read meter, used only with `hot`."""
     plan = torch.empty((ids.shape[0], 2), dtype=torch.int32, device=ids.device)
     _launch("resolve_experts", ids.device, (1, 1, 1), (1024, 1, 1),
             [ids, ids.shape[0], layer, layers, num_experts, table, owner, score, at, pending, owner.shape[0], clock, budget,
              plan, reads, step, share, float(half_life), int(cpu), float(admit),
-             _dummy(ids.device) if hot is None else hot, int(hot is not None), reads])
+             _dummy(ids.device) if hot is None else hot, int(hot is not None),
+             _dummy(ids.device) if l2_reads is None else l2_reads])
     return plan
 
 

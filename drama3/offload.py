@@ -9,12 +9,20 @@ With int8 or FP8 experts the decode kernels (`kernels.py`) keep the cache's tabl
 straight from host memory, so a decode step never waits on the host and runs as CUDA graphs. A prompt's pass runs each
 layer's experts as one grouped kernel, and int8 experts with few rows run on the CPU meanwhile: it reads host memory
 faster than PCIe carries it. Other formats look the cache up on the host and copy missed experts in.
+
+`DiskBackedStore` adds two tiers (docs/tiered-expert-store.md): L1 stays the VRAM `SlotPool`, L2 is a per-layer arena
+of pinned host slots sized by `ram_budget_bytes` (LRU, filled at the step boundary), and L3 is the converted file
+itself, read expert by expert by metered positional reads into pinned slots. Reads descend one tier at a time; L1
+fills source from L2 only. Full pin (`in RAM`) is the degenerate `ram_budget_bytes >= every expert's bytes` case.
 """
 import concurrent.futures
 import contextlib
+import ctypes
 import dataclasses
 import itertools
 import logging
+import os
+import threading
 import time
 
 import torch
@@ -90,19 +98,19 @@ def kernel_bank(weight):
     return None
 
 
-def quantized_gemv(kind, x, ids, plan, took_over, late, slot_fields, host_fields, rows, codebook):
+def quantized_gemv(kind, x, ids, plan, took_over, late, slot_fields, host_fields, rows, codebook, hot=None):
     """[k, rows]: a decode row's experts in an int8, W4A8 or W6A8 bank against x (float32, rotated; see
     kernels.gemv_int8 / gemv_codes)."""
     if kind == "int8":
-        return kernels.gemv_int8(x, ids, plan, took_over, late, slot_fields, host_fields, rows)
-    return kernels.gemv_codes(x, ids, plan, slot_fields, host_fields, codebook, int(kind[1]), rows)
+        return kernels.gemv_int8(x, ids, plan, took_over, late, slot_fields, host_fields, rows, hot)
+    return kernels.gemv_codes(x, ids, plan, slot_fields, host_fields, codebook, int(kind[1]), rows, hot)
 
 
-def quantized_grouped(kind, x, groups, slot_fields, host_fields, rows, codebook):
+def quantized_grouped(kind, x, groups, slot_fields, host_fields, rows, codebook, hot=None):
     """quantized_gemv for a prompt's rows (see kernels.grouped_int8 / grouped_codes)."""
     if kind == "int8":
-        return kernels.grouped_int8(x, groups, slot_fields, host_fields, rows)
-    return kernels.grouped_codes(x, groups, slot_fields, host_fields, codebook, int(kind[1]), rows)
+        return kernels.grouped_int8(x, groups, slot_fields, host_fields, rows, hot)
+    return kernels.grouped_codes(x, groups, slot_fields, host_fields, codebook, int(kind[1]), rows, hot)
 
 
 def resident_decode(x, ids, weights, banks, rows, kind, codebooks):
@@ -123,16 +131,16 @@ def resident_decode(x, ids, weights, banks, rows, kind, codebooks):
     return kernels.weighted_sum(out, weights.float())
 
 
-def grouped_experts(sorted_x, groups, slot_banks, host_banks, rows, kind, codebooks, always):
+def grouped_experts(sorted_x, groups, slot_banks, host_banks, rows, kind, codebooks, always, hot=None):
     """[rows, H] float32: sorted_x's rows through their experts, one grouped kernel per bank (see kernels.grouped_int8);
-    `always` is an int32 1 on the GPU."""
+    `always` is an int32 1 on the GPU; `hot`: the layer's arena table when the store is tiered."""
     if kind == "fp8":
         gate, up = kernels.grouped_fp8(sorted_x.float(), groups, slot_banks[0], host_banks[0], rows[0]).chunk(2, dim=-1)
         return kernels.grouped_fp8(nn.functional.silu(gate) * up, groups, slot_banks[1], host_banks[1], rows[1])
     hidden = quantized_grouped(kind, kernels.rotate(sorted_x.float(), always), groups, slot_banks[0], host_banks[0], rows[0],
-                               codebooks[0])
+                               codebooks[0], hot)
     return quantized_grouped(kind, kernels.rotate(hidden, always, swiglu=True), groups, slot_banks[1], host_banks[1], rows[1],
-                             codebooks[1])
+                             codebooks[1], hot)
 
 
 def resident_prefill(x, topk_idx, topk_weight, banks, rows, kind, codebooks, num_experts):
@@ -307,6 +315,8 @@ class ExpertStore:
         self.cache = None
         self.cache_bytes = cache_bytes
         self.pin = pin
+        # True for the tiered store: a sync-free decode step needs the CPU side to cover experts in neither L1 nor L2
+        self.tiered = False
         # set per generation: decode runs the kernels, never waiting on the host
         self.sync_free = False
         self.cpu = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="drama3-experts")
@@ -330,6 +340,42 @@ class ExpertStore:
         self.banks.append(banks)
         return OffloadedExperts(self, len(self.banks) - 1)
 
+    def wanted_bytes(self):
+        """What a session asks ComfyUI to free from the GPU when the cache size is automatic: the whole expert set."""
+        return sum(t.nbytes for banks in self.banks for bank in banks for t in bank.fields.values())
+
+    def hot_table(self, layer):
+        """The layer's (arena table, L2 meter) the decode kernels address through, (None, None) without an L2."""
+        return None, None
+
+    def sync_free_ok(self, device):
+        """Whether this store's banks let decode steps replay as CUDA graphs on `device`."""
+        return self.banks[0][0].kernel is not None and self.pin and kernels.available(device)
+
+    def lookup_banks(self, layer, ids):
+        """The banks the host-lookup decode reads: the hook lets a tiered store stage cold experts first."""
+        return self.banks[layer]
+
+    def stage_for_prefill(self, layer, experts):
+        """Hook: a tiered store stages `experts` into its arena before a grouped launch addresses them by id;
+        returns the experts that would not fit (the caller routes them to the CPU side)."""
+        return []
+
+    def begin_session(self, device):
+        """Hook: the tiered store allocates and publishes its hot tables when a generation opens."""
+
+    def end_session(self):
+        self.cache.report()
+        self.report_tiers()
+        self.cache = None
+        self.sync_free = False
+        self.cpu_experts = False
+        self.cpu_side = None
+        comfy.model_management.soft_empty_cache()
+
+    def report_tiers(self):
+        """Hook: a tiered store logs L2 hits and L3 reads/bandwidth at the end of a session."""
+
     @contextlib.contextmanager
     def session(self, device, patchers, cpu_decode, rows, cpu_experts=True):
         """One generation's expert cache, sized to the VRAM free at its start less what the patchers' weights on
@@ -345,12 +391,13 @@ class ExpertStore:
         pending = sum(p.model_size() - size for p, size in zip(patchers, loaded) if p.load_device == device)
         reserve = RESERVE_BASE + int(RESERVE_PER_ROW * rows)
         # other models (the codec, speech recognition) leave the VRAM to the cache; they load again when next used
-        wanted = self.cache_bytes or sum(t.nbytes for banks in self.banks for bank in banks for t in bank.fields.values())
+        wanted = self.cache_bytes or self.wanted_bytes()
         comfy.model_management.free_memory(wanted + pending + reserve, device,
                                            [m for m in comfy.model_management.current_loaded_models if m.model in patchers])
         budget = max(0, comfy.model_management.get_free_memory(device) - pending - reserve)
         if self.cache_bytes:
             budget = min(budget, self.cache_bytes)
+        self.begin_session(device)
         self.cache = SlotPool(self.banks, budget, device)
         if sum(p.loaded_size() for p in patchers) < sum(loaded):
             # ComfyUI's dynamic VRAM counted less free VRAM than there is (its last reading was taken before the codec
@@ -359,7 +406,7 @@ class ExpertStore:
             # at 250 ms a frame
             time.sleep(EVICTION_PAUSE)
             comfy.model_management.load_models_gpu(patchers)
-        self.sync_free = (self.banks[0][0].kernel is not None and self.pin and kernels.available(device))
+        self.sync_free = self.sync_free_ok(device)
         if self.sync_free and self.banks[0][0].kernel == "w4":
             # before any decode step is recorded as a graph, which cannot copy them in
             for bank in itertools.chain.from_iterable(self.banks):
@@ -371,17 +418,17 @@ class ExpertStore:
         # from the kernels' in the last bits
         self.cpu_experts = (cpu_experts and self.sync_free and self.banks[0][0].kernel == "int8"
                             and 2 * self.cache.count < len(self.banks) * self.banks[0][0].num_experts)
+        if self.tiered and self.sync_free and not self.cpu_experts:
+            # a sync-free decode step on the tiered store addresses L2 through the hot table; only the CPU side covers
+            # experts found in neither L1 nor L2, so without it (a big cache, repeatable takes) its steps run through
+            # the host-lookup decode instead
+            self.sync_free = False
         if cpu_decode and self.cpu_experts:
             self.cpu_side = CpuSide(len(self.banks), MAX_EXPERTS_PER_ROW, self.banks[0][0].in_features)
         try:
             yield
         finally:
-            self.cache.report()
-            self.cache = None
-            self.sync_free = False
-            self.cpu_experts = False
-            self.cpu_side = None
-            comfy.model_management.soft_empty_cache()
+            self.end_session()
 
     def between_steps(self):
         """Between decode steps with the CPU side: copy the experts it ran into the slots they reserved, and give the GPU
@@ -395,17 +442,20 @@ class ExpertStore:
         if x.shape[0] == 1 and self.sync_free and x.device == self.cache.device:
             return self.decode(layer, banks, x, topk_idx[0], topk_weight[0])
         if x.shape[0] == 1 and self.cache is not None:
-            slots = self.cache.slots(layer, topk_idx[0].tolist(), banks)
+            ids = topk_idx[0].tolist()
+            banks = self.lookup_banks(layer, ids)
+            slots = self.cache.slots(layer, ids, banks)
             gate_up, down = (bank.weight(self.cache.gather(index, slots), x.device) for index, bank in enumerate(banks))
             return experts_decode(x, gate_up, down, topk_weight[0])
         return self.prefill(layer, banks, x, topk_idx, topk_weight)
 
     def decode(self, layer, banks, x, ids, weights):
-        """One row x [1, H] through its experts `ids` [k] with the kernels: gate_up, SwiGLU, down, weighted sum."""
+        """One row x [1, H] through its experts `ids` [k] with the kernels: gate_up, SwiigiLU, down, weighted sum."""
         gate_up, down = banks
         cache, side = self.cache, self.cpu_side
+        hot, l2_reads = self.hot_table(layer)
         plan = kernels.resolve(ids, layer, len(self.banks), gate_up.num_experts, HALF_LIFE, side is not None, ADMIT,
-                               *cache.device_state())
+                               *cache.device_state(), hot=hot, l2_reads=l2_reads)
         slots_gate_up, slots_down = cache.fields
         weights = weights.float()
         if gate_up.kernel == "fp8":
@@ -415,12 +465,13 @@ class ExpertStore:
         kind = gate_up.kernel
 
         def experts(late):
-            """[k, H]: each expert's output, unweighted."""
+            """[k, H]: each expert's output, unweighted. Cold experts (no arena slot) give zeros in `late`: the CPU
+            side, which staged them into a scratch slot, owns their result."""
             hidden = quantized_gemv(kind, rotated, ids, plan, cache.took_over, late, slots_gate_up, gate_up.fields,
-                                    gate_up.rows("_qdata"), gate_up.codebook(x.device))
+                                    gate_up.rows("_qdata"), gate_up.codebook(x.device), hot)
             hidden = kernels.rotate(hidden, cache.took_over if late else cache.always, swiglu=True)
             return quantized_gemv(kind, hidden, ids, plan, cache.took_over, late, slots_down, down.fields,
-                                  down.rows("_qdata"), down.codebook(x.device))
+                                  down.rows("_qdata"), down.codebook(x.device), hot)
 
         rotated = kernels.rotate(x, cache.always)
         if side is None:
@@ -480,9 +531,14 @@ class ExpertStore:
         fills = rest[:min(cache.count // len(self.banks), len(free))]
         slots.update((expert, cache.assign(slot, layer, expert)) for expert, slot in zip(fills, free))
         fills = set(fills)
-        on_cpu = []
+        # a tiered store's grouped kernels read missed experts through the arena's hot table: stage them all first,
+        # and experts the arena cannot hold go to the CPU side (never to a launch with hot < 0)
+        overflow = self.stage_for_prefill(layer, [expert for expert in rest if expert not in slots])
+        on_cpu, cpu_us, gpu_us = list(overflow), 0.0, 0.0
         if self.cpu_experts:
-            on_cpu, cpu_us, gpu_us = self.split(rest[len(fills):], counts, cache.expert_bytes)
+            rest_cpu = [expert for expert in rest[len(fills):] if expert not in overflow]
+            cpu, cpu_us, gpu_us = self.split(rest_cpu, counts, cache.expert_bytes)
+            on_cpu += cpu
         cpu_set = set(on_cpu)
         groups = [(expert, slots.get(expert, -1), int(expert in fills), offsets[expert], counts[expert]) for expert in used if expert not in cpu_set]
         job = None
@@ -499,13 +555,14 @@ class ExpertStore:
             bank_rows = [bank.rows("weight" if gate_up.kernel == "fp8" else "_qdata") for bank in banks]
             codebooks = [bank.codebook(device) if gate_up.kernel == "w4" else None for bank in banks]
             out = grouped_experts(sorted_x, groups, cache.fields, [bank.fields for bank in banks], bank_rows, gate_up.kernel,
-                                  codebooks, cache.always)
+                                  codebooks, cache.always, self.hot_table(layer)[0])
             ended.record()
         if job is not None:
             result, cpu_seconds = job.result()
             out[index] = result.to(device, torch.float32)
             # the next pass's split follows what this one measured
-            self.cpu_scale = 0.5 * self.cpu_scale + 0.5 * 1e6 * cpu_seconds / cpu_us
+            if cpu_us:
+                self.cpu_scale = 0.5 * self.cpu_scale + 0.5 * 1e6 * cpu_seconds / cpu_us
             if groups is not None and len(groups) and gpu_us:
                 ended.synchronize()
                 self.gpu_scale = 0.5 * self.gpu_scale + 0.5 * 1e3 * started.elapsed_time(ended) / gpu_us
@@ -555,6 +612,323 @@ def timed(function, *args):
     """(function(*args), seconds it took)."""
     started = time.perf_counter()
     return function(*args), time.perf_counter() - started
+
+
+def available_ram_bytes():
+    """Free physical RAM in bytes (ctypes GlobalMemoryStatusEx, no new dependency), or None off Windows."""
+    try:
+        class Status(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong), ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong), ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong), ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong), ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        status = Status()
+        status.dwLength = ctypes.sizeof(status)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+        return int(status.ullAvailPhys)
+    except Exception:
+        return None
+
+
+class FieldMap:
+    """L3 addressing for one bank field inside the `.safetensors` file (ADR-001 decision 2): the header gives each
+    tensor a contiguous byte range, and expert `e` of a bank field is the range `begin + e * expert_bytes`."""
+
+    def __init__(self, begin, end, dtype, expert_shape):
+        self.begin, self.end = begin, end
+        self.dtype = dtype
+        self.expert_shape = tuple(expert_shape)
+        elements = 1
+        for dim in self.expert_shape:
+            elements *= dim
+        self.expert_bytes = elements * torch.tensor(0, dtype=dtype).element_size()
+
+
+DTYPE_BY_SAFETENSORS = {"F64": torch.float64, "F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16,
+                        "I64": torch.int64, "I32": torch.int32, "I16": torch.int16, "I8": torch.int8, "U8": torch.uint8,
+                        "BOOL": torch.bool, "F8_E4M3": torch.float8_e4m3fn, "F8_E5M2": torch.float8_e5m2}
+
+
+class LayerArena:
+    """One layer's L2: `slots` expert-sized slots per bank field in pinned host memory, a device `hot` table at a
+    fixed address (`hot_host` is its pinned mirror), and host-side bookkeeping. The addresses never change while the
+    session lives (recorded graphs read them); the *contents* of a slot that no hot entry points at may be written by
+    a fill any time, and hot entries change only when `DiskBackedStore.publish` runs at a step boundary (docs 1.2
+    rule 4). `slot_of`/`holder` track who is where, `used` is the LRU clock each expert last met, `l2_reads` the
+    kernel-side meter."""
+
+    def __init__(self, num_experts, banks_spec, slots, device):
+        self.num_experts, self.slots = num_experts, slots
+        self.fields = [{name: torch.empty((slots * rows, *rest), dtype=dtype, pin_memory=True)
+                        for name, (rows, rest, dtype) in spec.items()} for spec in banks_spec]
+        self.hot_host = torch.full((num_experts,), -1, dtype=torch.int32, pin_memory=True)
+        self.hot = torch.full((num_experts,), -1, dtype=torch.int32, device=device)
+        self.l2_reads = torch.zeros((num_experts,), dtype=torch.int32, device=device)
+        self.slot_of, self.holder, self.used = {}, {}, {}
+        self.clock = 0
+
+    def reset(self):
+        self.hot_host.fill_(-1)
+        self.hot.copy_(self.hot_host)
+        self.l2_reads.zero_()
+        self.slot_of, self.holder, self.used = {}, {}, {}
+        self.clock = 0
+
+
+class DiskBank:
+    """One layer's expert bank as L3 descriptors plus its L2 arena, quacking like HostBank: `fields` is the arena's
+    pinned tensors when there is one (the decode kernels then read a missed expert through `hot[expert]`, exactly as
+    they read `add()`'s whole banks), or a one-expert pinned scratch when L2 is off (`ram_budget_bytes` 0), where
+    `take` reads the expert from disk on the spot."""
+
+    def __init__(self, store, layer, index, kind, num_experts, rows_spec, layout, params, shared, maps):
+        self.store, self.layer, self.index = store, layer, index
+        self.kernel, self.num_experts = kind, num_experts
+        self.rows_spec = rows_spec  # {field: (rows_per_expert, rest_dims, dtype)}
+        self.layout, self.params, self.shared, self.maps = layout, params, shared, maps
+        self.shared_on = {}
+        self.in_features = params.orig_shape[-1] if params is not None else None
+        self.fields = {}
+        self.scratch = None  # one-expert pinned read area, allocated on the first cold overflow
+
+    def attach(self, fields):
+        """Point this bank's `fields` at its layer's arena fields, or its one-expert scratch (L2 off): once per session."""
+        self.fields = fields
+
+    def rows(self, name):
+        return self.rows_spec[name][0]
+
+    def read_into(self, expert, fields, base_rows):
+        """Read the expert's fields from L3 into `fields` at row `base_rows`: metered positional reads, one per field."""
+        with self.store.l3_lock:
+            for name, fmap in self.maps.items():
+                dtype = self.rows_spec[name][2]
+                target = fields[name][base_rows[name]:base_rows[name] + self.rows(name)].reshape(-1)
+                os.lseek(self.store.fd, fmap.begin + expert * fmap.expert_bytes, os.SEEK_SET)
+                offset = 0
+                while offset < fmap.expert_bytes:
+                    chunk = os.read(self.store.fd, min(fmap.expert_bytes - offset, 1 << 20))
+                    if not chunk:
+                        raise OSError(f"Drama 3: short read on {self.store.path} at "
+                                      f"{fmap.begin + expert * fmap.expert_bytes + offset}")
+                    source = torch.frombuffer(bytearray(chunk), dtype=dtype)
+                    start = offset // source.element_size()
+                    target[start:start + source.numel()].copy_(source)
+                    offset += len(chunk)
+            self.store.meter(self.maps, time.perf_counter())
+
+    def _staged(self, expert):
+        """(fields, slot) to read expert `expert` from: its arena slot, staging it in first if the arena has room;
+        otherwise a one-expert scratch (the expert stays cold: a full arena is a fixed cache, docs 4, and no hot
+        slot's contents may be rewritten while a step replays, docs 1.2 rule 4)."""
+        slot = self.store.ensure_hot(self.layer, self.index, expert)
+        if slot >= 0:
+            return self.fields, slot
+        if self.scratch is None:
+            self.scratch = {n: torch.empty((rows, *dims), dtype=dtype, pin_memory=self.store.pin)
+                            for n, (rows, dims, dtype) in self.rows_spec.items()}
+        self.read_into(expert, self.scratch, {n: 0 for n in self.scratch})
+        return self.scratch, -1
+
+    def take(self, fields, first, last):
+        """Expert [first, last) laid out like this bank's fields, from its arena slot or the scratch. One expert at
+        a time: every host-side caller of a disk bank works expert by expert. (`fields` is ignored: it keeps the
+        HostBank.take signature the SlotPool calls with.)"""
+        assert last == first + 1, "disk banks serve one expert at a time"
+        here, slot = self._staged(first)
+        if slot < 0:
+            return {n: here[n][:self.rows(n)] for n in here}
+        return {n: here[n][slot * self.rows(n):(slot + 1) * self.rows(n)] for n in here}
+
+    def to_device(self, first, last, device):
+        return {n: t.to(device, non_blocking=True) for n, t in self.take(self.fields, first, last).items()}
+
+    def _shared(self, device):
+        if device not in self.shared_on:
+            self.shared_on[device] = {n: v.to(device) for n, v in self.shared.items()}
+        return self.shared_on[device]
+
+    def codebook(self, device):
+        return self._shared(device).get("codebook")
+
+    def cpu_linear(self, x, expert):
+        """Rows x [M, K] (bfloat16, rotated) through int8 expert `expert` on the CPU: [M, N]."""
+        rows = self.rows("_qdata")
+        here, slot = self._staged(expert)
+        base = (slot if slot >= 0 else 0) * rows
+        return torch._weight_int8pack_mm(x, here["_qdata"][base:base + rows],
+                                         here["scale"][base:base + rows].to(torch.bfloat16))
+
+    def weight(self, fields, device):
+        if self.kernel == "fp8":
+            return dequantize_fp8(fields["weight"].view(torch.float8_e4m3fn), fields["scale"], torch.bfloat16)
+        fields = dict(fields)
+        qdata = fields.pop("_qdata")
+        return QuantizedTensor(qdata, self.layout, dataclasses.replace(self.params, orig_shape=(qdata.shape[0], self.in_features),
+                                                                       **fields, **self._shared(device)))
+
+
+class DiskBackedStore(ExpertStore):
+    """Three tiers (docs/tiered-expert-store.md): L1 is the unchanged VRAM `SlotPool` and fills from L2 only; L2 is a
+    pinned per-layer arena of `ram_budget_bytes // (layers * expert_bytes)` slots, LRU, changed only at step
+    boundaries; L3 is the converted file, read expert by expert by metered positional reads. `ram_budget_bytes` 0
+    runs L1 straight over L3 (host-lookup decode); a budget at or above the whole expert set is the old full pin.
+    The decode kernels address L2 through a fixed `hot` table whose values move only between steps."""
+
+    def __init__(self, cache_bytes, pin, ram_budget_bytes):
+        super().__init__(cache_bytes, pin)
+        self.ram_budget_bytes = ram_budget_bytes
+        self.tiered = True
+        self.path = None
+        self.fd = None
+        self.specs = []  # per layer: (kind, num_experts, layout, params, shared, banks_spec, maps)
+        self.arenas = []
+        self.publishing = []  # (layer, expert, slot) staged since the last boundary; slot -1 means "do not publish"
+        self.read_bytes = self.read_count = 0
+        self.read_seconds = 0.0
+        self.l3_lock = threading.Lock()
+
+    def add_disk(self, path, kind, num_experts, layout, params, shared, banks_spec, maps):
+        """Take one layer's experts as L3 descriptors instead of tensors: `banks_spec` per bank maps each field to
+        (rows_per_expert, per-expert dims, dtype), `maps` to its FieldMap. Returns the OffloadedExperts replacement,
+        like add(); the banks themselves appear when the first session sizes the arenas."""
+        if self.path is None:
+            self.path = path
+            self.fd = os.open(path, os.O_RDONLY)
+        self.specs.append((kind, num_experts, layout, params, shared, banks_spec, maps))
+        self.banks.append(tuple(DiskBank(self, len(self.specs) - 1, index, kind, num_experts, spec, layout, params, shared,
+                                         bank_maps)
+                                for index, (spec, bank_maps) in enumerate(zip(banks_spec, maps))))
+        return OffloadedExperts(self, len(self.specs) - 1)
+
+    def expert_bytes(self, layer=0):
+        """One expert of `layer`, every field of every bank."""
+        return sum(fmap.expert_bytes for bank in self.specs[layer][6] for fmap in bank.values())
+
+    def wanted_bytes(self):
+        """L1's automatic size asks for what the VRAM cache alone would hold: the full set, as a whole-pinning store's
+        session does (the arenas are host memory, outside this budget)."""
+        return self.expert_bytes() * len(self.specs) * self.specs[0][1]
+
+    def sync_free_ok(self, device):
+        return (self.pin and bool(self.arenas) and self.specs[0][0] in ("int8", "w4", "w6")
+                and self.arenas[0].slots > 0 and kernels.available(device))
+
+    def begin_session(self, device):
+        """Size the arenas (even split across layers: docs 1.1), allocate the scratch for the L2-off path, and build
+        the banks' field views. Addresses are fixed for the session's lifetime (docs risk 1)."""
+        layers = len(self.specs)
+        per_expert = self.expert_bytes()
+        slots = self.ram_budget_bytes // (layers * per_expert) if self.ram_budget_bytes and per_expert else 0
+        self.arenas = []
+        if slots:
+            logging.info("Drama 3 tiered store: %d slots per layer over %d layers, %.2f GiB pinned, %.2f MiB per expert",
+                         slots, layers, slots * per_expert * layers / 1024 ** 3, per_expert / 1024 ** 2)
+            for spec in self.specs:
+                self.arenas.append(LayerArena(spec[1], spec[5], slots, device))
+        else:
+            logging.info("Drama 3 tiered store: no L2 (ram_budget_gb 0 or too small), the VRAM cache reads the disk "
+                         "directly through the host-lookup decode")
+        for layer, banks in enumerate(self.banks):
+            for index, bank in enumerate(banks):
+                bank.attach(self.arenas[layer].fields[index] if self.arenas else {})
+        for arena in self.arenas:
+            arena.reset()
+
+    def end_session(self):
+        for arena in self.arenas:
+            arena.l2_reads.zero_()
+        self.publishing = []
+        super().end_session()
+
+    # -- L3: metered positional reads (ADR-001 decision 2) --------------------------------------------------------
+
+    def meter(self, maps, started):
+        """L3 counters the acceptance fixture cross-checks (docs 5): every byte, every read, every second."""
+        self.read_bytes += sum(f.expert_bytes for f in maps.values())
+        self.read_count += 1
+        self.read_seconds += time.perf_counter() - started
+
+    # -- L2: the arena, changed only at boundaries ----------------------------------------------------------------
+
+    def ensure_hot(self, layer, bank_index, expert):
+        """Put `(layer, expert)` (both banks of the layer share one slot) into an L2 slot; returns the slot, or -1
+        when L2 is off or the arena is full (a fixed cache: the expert stays cold, docs 4). The fill is recorded in
+        `publishing`: the expert joins the hot tables only at the next step boundary (docs 1.2 rule 4)."""
+        if not self.arenas:
+            return -1
+        arena = self.arenas[layer]
+        if expert in arena.slot_of:
+            arena.used[expert] = arena.clock
+            return arena.slot_of[expert]
+        slot = next((s for s in range(arena.slots) if s not in arena.holder), None)
+        if slot is None:
+            return -1
+        for bank in self.banks[layer]:
+            bank.read_into(expert, arena.fields[bank.index], {n: slot * bank.rows(n) for n in bank.rows_spec})
+        self.staged(layer, expert, slot)
+        return slot
+
+    def staged(self, layer, expert, slot):
+        """Record a completed fill: the expert joins the hot table at the next boundary only (docs 1.2 rule 4)."""
+        arena = self.arenas[layer]
+        arena.slot_of[expert], arena.holder[slot], arena.used[expert] = slot, expert, arena.clock
+        self.publishing.append((layer, expert, slot))
+
+    def hot_table(self, layer):
+        if not self.arenas:
+            return None, None
+        return self.arenas[layer].hot, self.arenas[layer].l2_reads
+
+    def publish(self):
+        """The step-boundary window: apply every completed fill to the pinned mirrors and upload each layer's hot
+        table once, at its fixed address (recorded graphs read it as of their own launch)."""
+        if not self.publishing:
+            return
+        for layer, expert, slot in self.publishing:
+            self.arenas[layer].hot_host[expert] = slot
+        for arena in self.arenas:
+            arena.hot.copy_(arena.hot_host, non_blocking=True)
+        self.publishing = []
+
+    def between_steps(self):
+        super().between_steps()
+        for arena in self.arenas:
+            arena.clock += 1
+        self.publish()
+
+    def lookup_banks(self, layer, ids):
+        """The host-lookup decode over disk: stage every expert of the step (a cold one is a synchronous read - the
+        path is not sync-free anyway), publish, then the SlotPool fills its slots from the arena as usual."""
+        for expert in ids:
+            self.ensure_hot(layer, 0, expert)
+        if self.arenas:
+            self.arenas[layer].clock += 1
+        self.publish()
+        return self.banks[layer]
+
+    def stage_for_prefill(self, layer, experts):
+        """The grouped prefill kernel addresses the arena by `hot[expert]`, so every expert it will read must be hot
+        before launch. Returns the experts that would not fit: the caller routes them elsewhere."""
+        if not self.arenas:
+            return experts
+        overflow = [expert for expert in experts
+                    if self.ensure_hot(layer, 0, expert) < 0 and expert not in self.arenas[layer].slot_of]
+        self.arenas[layer].clock += 1
+        self.publish()
+        return overflow
+
+    def report_tiers(self):
+        per_second = self.read_bytes / 1024 ** 2 / max(self.read_seconds, 1e-9)
+        if not self.arenas:
+            logging.info("Drama 3 disk store: L2 off; L3: %d expert reads, %.2f GiB, %.0f MB/s",
+                         self.read_count, self.read_bytes / 1024 ** 3, per_second)
+            return
+        l2_reads = sum(int(arena.l2_reads.sum()) for arena in self.arenas)
+        logging.info("Drama 3 disk store: %d slots per layer; L2 answered %d expert reads; L3: %d expert reads, "
+                     "%.2f GiB, %.0f MB/s", self.arenas[0].slots, l2_reads, self.read_count, self.read_bytes / 1024 ** 3,
+                     per_second)
 
 
 class SlotPool:
