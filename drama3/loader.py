@@ -293,7 +293,7 @@ def expert_params(kind, layout, num_experts, rows, cols, banks_spec, shared, dty
     fields.update(tensors)
     if kind == "w4" and "codebook" in shared:
         fields["codebook"] = shared["codebook"]
-    return cls.Params(**{f.name: fields[f.name] for f in dataclasses.fields(cls) if f.name in fields})
+    return cls.Params(**{f.name: fields[f.name] for f in dataclasses.fields(cls.Params) if f.name in fields})
 
 
 class Codec:
