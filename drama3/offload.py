@@ -365,7 +365,8 @@ class ExpertStore:
         """Hook: the tiered store allocates and publishes its hot tables when a generation opens."""
 
     def end_session(self):
-        self.cache.report()
+        if self.cache is not None:
+            self.cache.report()
         self.report_tiers()
         self.cache = None
         self.sync_free = False
@@ -699,8 +700,12 @@ class DiskBank:
     def rows(self, name):
         return self.rows_spec[name][0]
 
-    def read_into(self, expert, fields, base_rows):
-        """Read the expert's fields from L3 into `fields` at row `base_rows`: metered positional reads, one per field."""
+    def read_into(self, expert, fields, base_rows, refresh=False):
+        """Read the expert's fields from L3 into `fields` at row `base_rows`: metered positional reads, one per field.
+        `refresh`: `fields` is this bank's one-expert scratch - every copy enqueued from its previous contents must
+        have landed before it is overwritten (the slot-per-expert arena needs no such wait, docs 1.2 rule 4)."""
+        if refresh and torch.cuda.is_available():
+            torch.cuda.synchronize()
         with self.store.l3_lock:
             for name, fmap in self.maps.items():
                 dtype = self.rows_spec[name][2]
@@ -733,7 +738,7 @@ class DiskBank:
         if slot >= 0:
             return self.fields, slot
         scratch = self.ensure_scratch()
-        self.read_into(expert, scratch, {n: 0 for n in scratch})
+        self.read_into(expert, scratch, {n: 0 for n in scratch}, refresh=True)
         return scratch, -1
 
     def take(self, fields, first, last):
@@ -763,7 +768,7 @@ class DiskBank:
         here, slot = self._staged(expert)
         base = (slot if slot >= 0 else 0) * rows
         return torch._weight_int8pack_mm(x, here["_qdata"][base:base + rows],
-                                         here["scale"][base:base + rows].to(torch.bfloat16))
+                                         here["scale"][base:base + rows].view(-1).to(torch.bfloat16))
 
     def weight(self, fields, device):
         if self.kernel == "fp8":
@@ -802,7 +807,9 @@ class DiskBackedStore(ExpertStore):
         like add(); the banks themselves appear when the first session sizes the arenas."""
         if self.path is None:
             self.path = path
-            self.fd = os.open(path, os.O_RDONLY)
+            # O_BINARY matters on Windows: the CRT default is text mode, where a 0x1A byte ends reads early and
+            # translated counts desynchronise every positional lseek afterwards (the short reads seen in selfcheck)
+            self.fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         self.specs.append((kind, num_experts, layout, params, shared, banks_spec, maps))
         self.banks.append(tuple(DiskBank(self, len(self.specs) - 1, index, kind, num_experts, spec, layout, params, shared,
                                          bank_maps)
@@ -823,20 +830,20 @@ class DiskBackedStore(ExpertStore):
                 and self.arenas[0].slots > 0 and kernels.available(device))
 
     def begin_session(self, device):
-        """Size the arenas (even split across layers: docs 1.1), allocate the scratch for the L2-off path, and build
-        the banks' field views. Addresses are fixed for the session's lifetime (docs risk 1)."""
+        """Size the arenas (even split across layers: docs 1.1) once - their pinned addresses persist for the store's
+        whole life (docs risk 1) and each generation starts from empty hot tables."""
         layers = len(self.specs)
         per_expert = self.expert_bytes()
         slots = self.ram_budget_bytes // (layers * per_expert) if self.ram_budget_bytes and per_expert else 0
-        self.arenas = []
-        if slots:
+        if not self.arenas and slots:
             logging.info("Drama 3 tiered store: %d slots per layer over %d layers, %.2f GiB pinned, %.2f MiB per expert",
                          slots, layers, slots * per_expert * layers / 1024 ** 3, per_expert / 1024 ** 2)
             for spec in self.specs:
                 self.arenas.append(LayerArena(spec[1], spec[5], slots, device))
-        else:
+        elif not self.arenas:
             logging.info("Drama 3 tiered store: no L2 (ram_budget_gb 0 or too small), the VRAM cache reads the disk "
                          "directly through the host-lookup decode")
+        self.read_bytes, self.read_count, self.read_seconds = 0, 0, 0.0
         for layer, banks in enumerate(self.banks):
             for index, bank in enumerate(banks):
                 bank.attach(self.arenas[layer].fields[index] if self.arenas else bank.ensure_scratch())
@@ -844,8 +851,6 @@ class DiskBackedStore(ExpertStore):
             arena.reset()
 
     def end_session(self):
-        for arena in self.arenas:
-            arena.l2_reads.zero_()
         self.publishing = []
         super().end_session()
 

@@ -124,6 +124,8 @@ def expert_field_maps(header, data_begin, num_experts, format):
             continue
         parts = key.split(".")
         layer, name = int(parts[2]), parts[5]
+        if not fp8 and ".".join(parts[6:]) == "comfy_quant":
+            continue  # per-bank JSON blob, not expert data
         if fp8:  # gate_up_weight / gate_up_scale / down_weight / down_scale, one name segment
             bank, suffix = ("gate_up_proj" if name.startswith("gate_up") else "down_proj"), name.split("_", 1)[1]
         else:  # <bank>.<weight|weight_scale|weight_s_rel|weight_s_channel|weight_codebook|comfy_quant>
@@ -215,10 +217,13 @@ def load_drama3_on_disk(path, second_device, split, expert_cache_gb, pin_experts
     if avail is not None and avail < budget + margin:
         raise ValueError(f"Drama 3: {ram_budget_gb} GB of expert hot set plus a {margin / 1024 ** 3:.1f} GB margin needs "
                          f"more free RAM than this machine has ({avail / 1024 ** 3:.1f} GB free); lower ram_budget_gb.")
-    kind = {"int8_convrot": "int8", "w4a8": "w4", "w6a8": "w6", "fp8": "fp8"}.get(format)
+    kind = {"int8_convrot": "int8", "w4a8": "w4", "w6a8": "w6"}.get(format)
+    if kind is None:
+        raise ValueError('Drama 3: experts="on disk" serves the int8 ConvRot, W4A8 and W6A8 files; an FP8 file needs '
+                         '"in RAM" or "in VRAM" (its FP8Experts module allocates the whole bank at build, which is '
+                         'the front-door spike this mode exists to avoid - docs 3 risk 6, decided at施工).')
     experts = DiskBackedStore(int(expert_cache_gb * 1024 ** 3), pin_experts, budget)
-    layout = {"int8": "TensorWiseINT8Layout", "w4": "AsymW4A8Int8Layout", "w6": "AsymW4A8Int8Layout",
-              "fp8": "TensorCoreFP8E4M3Layout"}[kind]
+    layout = {"int8": "TensorWiseINT8Layout", "w4": "AsymW4A8Int8Layout", "w6": "AsymW4A8Int8Layout"}[kind]
     with safetensors.safe_open(path, framework="pt", device="cpu") as handle:
         line_head = (handle.get_tensor(LINE_HEAD_KEY) if LINE_HEAD_KEY in header
                      else comfy.utils.load_torch_file(LINE_HEAD_PATH)["weight"])
@@ -272,7 +277,14 @@ def expert_params(kind, layout, num_experts, rows, cols, banks_spec, shared, dty
     from comfy_kitchen.tensor import get_layout_class
     cls = get_layout_class(layout)
     orig = (num_experts * rows, cols)
-    tensors = {name: torch.zeros(spec[0], *spec[1], dtype=spec[2]) for name, spec in banks_spec[0].items() if name != "codebook"}
+    tensors = {}
+    for name, spec in banks_spec[0].items():
+        if name == "codebook":
+            continue
+        dtype = spec[2]
+        if kind in ("w4", "w6") and name == "scale" and dtype == torch.uint8:
+            dtype = torch.float8_e4m3fn  # the group scales ride the file as bytes, the Params wants the fp8 view
+        tensors[name] = torch.zeros(spec[0], *spec[1], dtype=dtype)
     fields = dict(orig_dtype=dtype, orig_shape=orig)
     if kind == "int8":
         fields.update(convrot=True, convrot_groupsize=256)
