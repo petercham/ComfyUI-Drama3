@@ -194,7 +194,7 @@ Estimated diff ~500-700 lines total (design-phase estimate, to be re-checked on 
 |---|---|---|
 | `drama3/offload.py` | New `DiskBackedStore(ExpertStore)` subclass (or a mode inside `ExpertStore`): `add_disk`, L2 arena alloc (`L2Arena` per layer: pinned tensors of `k` slots + device `hot` table), `ensure_hot`, staging arena + reader thread, eviction batch in `between_steps`, extended `report`. `pinned()`/`kernel_bank`/kernels wrappers unchanged. | ~250 |
 | `drama3/kernels.py` | NVRTC sources: `resolve_experts` gains `const int* hot` and pre-resolves L2 misses (code 2 / host path signal); `gemv_int8`/`gemv_fp8`/`gemv_codes`/`grouped_*` replace `id * N * K` with `s = hot[id]; s >= 0 ? arena + s * ... : <unchanged slot math>` (fp8/codes fill path writes slot as today). Python launchers add the `hot`/arena arg pairs. | ~80 |
-| `drama3/loader.py` | `load_drama3`: new `ram_budget_gb` param; for `experts="on disk"`: open the file's safetensors header, pop expert keys from the state dict *before* building the model (the state read stays as today, but expert tensors are dropped right after their FieldMap is recorded; the model then never allocates the expert banks — `add_disk` replaces the modules), `ExpertStore(..., ram_budget_bytes=...)`, availability check `psutil`-free via `ctypes GlobalMemoryStatusEx`. | ~90 |
+| `drama3/loader.py` | `load_drama3`: new `ram_budget_gb` param. For `experts="on disk"` the file is opened **without** `comfy.utils.load_torch_file` over the whole file (that would materialise all 36 GB and defeat the mode on a 20 GB host): a `safetensors.safe_open` pass reads the header, records the expert tensors' `(offset, rows, stride, dtype)` into a per-layer `FieldMap`, and `get_tensor`s only the non-expert keys (~4 GB on the int8 file); the model is built with the expert modules as today and `add_disk` replaces them from the FieldMap. Availability check via `ctypes` `GlobalMemoryStatusEx` (no new dependency). | ~120 |
 | `nodes.py` | `experts` combo gains `"on disk"`; new `ram_budget_gb` Float input (advanced=False); tooltips; validation (budget ≥ one expert pair; ≤ avail; `in VRAM` unchanged). | ~40 |
 | `drama3/model.py` | untouched (the `OffloadedExperts` stand-in is already the swap point). | 0 |
 | `drama3/generate.py` | untouched except it already calls `between_steps()`/`after_layer` — the tier store reuses those hooks. If the store needs a pre-step settle, hook inside `between_steps`. | 0-10 |
@@ -213,9 +213,10 @@ Risks (登记, each needs a test on the施工 ticket):
 4. **Consistency with `repeatable_takes`**: the tier path changes *which* experts are cold, not the
    arithmetic; with `repeatable=True` the CPU side is off, so the disk path in decode runs only
    through host-lookup decode for non-int8 — deterministic per format as today.
-5. **Loader transient memory**: ensure expert tensors are released (`del`/pop) before
-   `load_state_dict`, or the disk mode still spikes at ~2x file size during load and the point is
-   lost on the 20 GB host. This is the single biggest施工 trap; call it out in the ticket.
+5. **Loader transient memory**: "on disk" must never route the expert tensors through RAM — that is
+   why the loader switches to `safe_open` selective reading instead of `load_torch_file` over the
+   whole file (see the loader row above and ADR consequence 2). The whole-file state dict would
+   spike at ~36 GB on a 20 GB host and defeat the mode at its own front door.
 6. **FP8 banks on disk**: `FP8HostBank` flattens `[E, rows, cols]` into rows; offsets map the same
    way (one tensor per layer/field), and the fp8 decode path is not sync-free anyway — host-lookup
    covers it; kernels' fp8 indirect table is optional (can keep direct `id * N * K` for fp8 while
