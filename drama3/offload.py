@@ -718,18 +718,23 @@ class DiskBank:
                     offset += len(chunk)
             self.store.meter(self.maps, time.perf_counter())
 
-    def _staged(self, expert):
-        """(fields, slot) to read expert `expert` from: its arena slot, staging it in first if the arena has room;
-        otherwise a one-expert scratch (the expert stays cold: a full arena is a fixed cache, docs 4, and no hot
-        slot's contents may be rewritten while a step replays, docs 1.2 rule 4)."""
-        slot = self.store.ensure_hot(self.layer, self.index, expert)
-        if slot >= 0:
-            return self.fields, slot
+    def ensure_scratch(self):
+        """This bank's one-expert pinned read area: its `fields` when L2 is off, and the cold overflow read area when
+        the arena is full (no hot slot's contents may be rewritten while a step replays, docs 1.2 rule 4)."""
         if self.scratch is None:
             self.scratch = {n: torch.empty((rows, *dims), dtype=dtype, pin_memory=self.store.pin)
                             for n, (rows, dims, dtype) in self.rows_spec.items()}
-        self.read_into(expert, self.scratch, {n: 0 for n in self.scratch})
-        return self.scratch, -1
+        return self.scratch
+
+    def _staged(self, expert):
+        """(fields, slot) to read expert `expert` from: its arena slot, staged in first if the arena has room;
+        otherwise the scratch (the expert stays cold: a full arena is a fixed cache, docs 4)."""
+        slot = self.store.ensure_hot(self.layer, self.index, expert)
+        if slot >= 0:
+            return self.fields, slot
+        scratch = self.ensure_scratch()
+        self.read_into(expert, scratch, {n: 0 for n in scratch})
+        return scratch, -1
 
     def take(self, fields, first, last):
         """Expert [first, last) laid out like this bank's fields, from its arena slot or the scratch. One expert at
@@ -765,6 +770,8 @@ class DiskBank:
             return dequantize_fp8(fields["weight"].view(torch.float8_e4m3fn), fields["scale"], torch.bfloat16)
         fields = dict(fields)
         qdata = fields.pop("_qdata")
+        if "scale" in fields and fields["scale"].dtype == torch.uint8:  # W4A8 group scales ride the arena as bytes
+            fields["scale"] = fields["scale"].view(torch.float8_e4m3fn)
         return QuantizedTensor(qdata, self.layout, dataclasses.replace(self.params, orig_shape=(qdata.shape[0], self.in_features),
                                                                        **fields, **self._shared(device)))
 
@@ -832,7 +839,7 @@ class DiskBackedStore(ExpertStore):
                          "directly through the host-lookup decode")
         for layer, banks in enumerate(self.banks):
             for index, bank in enumerate(banks):
-                bank.attach(self.arenas[layer].fields[index] if self.arenas else {})
+                bank.attach(self.arenas[layer].fields[index] if self.arenas else bank.ensure_scratch())
         for arena in self.arenas:
             arena.reset()
 

@@ -81,12 +81,18 @@ class Drama3Loader(io.ComfyNode):
             description="Fish Audio Drama 3, converted with the pack's tools/convert.py (int8 ConvRot: 36 GB).",
             inputs=[
                 io.Combo.Input("model_name", options=folder_paths.get_filename_list("diffusion_models")),
-                io.Combo.Input("experts", options=["in RAM", "in VRAM"], default="in RAM",
+                io.Combo.Input("experts", options=["in RAM", "in VRAM", "on disk"], default="in RAM",
                                tooltip="Where the 256 x 40 routed experts (90% of the model) live. In RAM, each frame copies only the "
                                        "8 experts per layer it uses and keeps recent ones in a VRAM cache: needs the file's size in "
-                                       "system RAM. In VRAM needs the whole file in VRAM (or split over two GPUs)."),
+                                       "system RAM. In VRAM needs the whole file in VRAM (or split over two GPUs). On disk keeps them "
+                                       "on the SSD and reads each expert as it is used, beside a pinned RAM hot set and the VRAM cache: "
+                                       "for machines that cannot hold the file in RAM; needs an NVMe-class disk for good throughput."),
                 io.Float.Input("expert_cache_gb", default=0.0, min=0.0, max=256.0, step=0.5,
                                tooltip="VRAM for cached experts when they live in RAM; 0 uses what is free when generation starts."),
+                io.Float.Input("ram_budget_gb", default=8.0, min=0.0, max=256.0, step=0.5,
+                               tooltip="RAM held pinned for the expert hot set when experts are on disk; 0 runs the VRAM cache "
+                                       "directly over the disk (works, slower). The load refuses a budget above free RAM minus "
+                                       "a margin and says so."),
                 io.Combo.Input("second_gpu", options=gpu_choices(), default="none", advanced=True,
                                tooltip="Run the last backbone layers, the head and the tower on this GPU. The int8 file fits two "
                                        "24 GB cards with the experts in VRAM."),
@@ -103,14 +109,15 @@ class Drama3Loader(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model_name, experts="in RAM", expert_cache_gb=0.0, second_gpu="none", split_layer=0,
-                pin_experts=True) -> io.NodeOutput:
+    def execute(cls, model_name, experts="in RAM", expert_cache_gb=0.0, ram_budget_gb=8.0, second_gpu="none",
+                split_layer=0, pin_experts=True) -> io.NodeOutput:
         path = folder_paths.get_full_path_or_raise("diffusion_models", model_name)
         second = None if second_gpu == "none" else torch.device(second_gpu)
         if second is not None and second == comfy.model_management.get_torch_device():
             raise ValueError(f"Drama 3: the second GPU must differ from ComfyUI's main device {second}")
         return io.NodeOutput(load_drama3(path, second, split_layer, experts_in_ram=experts == "in RAM",
-                                         expert_cache_gb=expert_cache_gb, pin_experts=pin_experts))
+                                         expert_cache_gb=expert_cache_gb, pin_experts=pin_experts,
+                                         experts_on_disk=experts == "on disk", ram_budget_gb=ram_budget_gb))
 
 
 class Drama3CodecLoader(io.ComfyNode):

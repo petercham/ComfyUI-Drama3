@@ -4,6 +4,7 @@ import json
 import logging
 import os
 
+import safetensors
 import torch
 
 import comfy.model_management
@@ -13,7 +14,7 @@ import comfy.utils
 from .codec import Drama3Codec
 from .config import LINE_HEAD_IDS, LINE_HEAD_KEY, parse_config
 from .model import Drama3Model, SecondGPU
-from .offload import ExpertStore, HostEmbedding
+from .offload import DTYPE_BY_SAFETENSORS, DiskBackedStore, ExpertStore, FieldMap, HostEmbedding, available_ram_bytes
 
 TOKENIZER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fish", "tokenizer.json")
 # The LM head rows of the newline and <|audio_separator|> of the first release, which its converted files leave out: a
@@ -103,7 +104,51 @@ def auto_split(model, first_device, second_device):
     return best[1]
 
 
-def load_drama3(path, second_device=None, split=0, experts_in_ram=False, expert_cache_gb=0.0, pin_experts=True):
+def read_safetensors_header(path):
+    """The file's header JSON and the first byte of tensor data: byte ranges for the tiered store's FieldMaps."""
+    with open(path, "rb") as handle:
+        length = int.from_bytes(handle.read(8), "little")
+        header = json.loads(handle.read(length))
+    return header, length + 8
+
+
+def expert_field_maps(header, data_begin, num_experts, format):
+    """Per layer, per bank: (banks_spec, maps) for `add_disk`, read off the header alone. Keys follow tools/convert.py:
+    quantized banks are `model.layers.N.mlp.experts.<bank>.{weight, weight_scale, comfy_quant, ...}`, FP8 ones are
+    `...experts.{gate_up,down}_{weight,scale}`. Expert tensors are [E, ...]: the expert range is fixed-size and
+    contiguous, which is the whole reason L3 addressing is one multiplication."""
+    fp8 = format == "fp8"
+    layers = {}
+    for key, entry in header.items():
+        if key == "__metadata__" or ".mlp.experts." not in key or not key.startswith("model.layers."):
+            continue
+        parts = key.split(".")
+        layer, name = int(parts[2]), parts[5]
+        if fp8:  # gate_up_weight / gate_up_scale / down_weight / down_scale, one name segment
+            bank, suffix = ("gate_up_proj" if name.startswith("gate_up") else "down_proj"), name.split("_", 1)[1]
+        else:  # <bank>.<weight|weight_scale|weight_s_rel|weight_s_channel|weight_codebook|comfy_quant>
+            bank, suffix = name, ".".join(parts[6:])
+        dtype = DTYPE_BY_SAFETENSORS[entry["dtype"]]
+        shape = entry["shape"]
+        begin, end = entry["data_offsets"]
+        bank_maps = layers.setdefault(layer, {}).setdefault(bank, ({}, {}, {}))
+        spec, maps, extra = bank_maps
+        if shape and shape[0] == num_experts:  # one row-group per expert: L3-addressable
+            field = {"weight": "_qdata", "weight_scale": "scale", "weight_s_rel": "scale", "weight_s_channel": "s_channel",
+                     "gate_up_weight": "weight", "gate_up_scale": "scale", "down_weight": "weight",
+                     "down_scale": "scale"}.get(suffix, suffix)
+            rows, *rest = shape[1:]
+            spec[field] = (rows, tuple(rest), dtype)
+            maps[field] = FieldMap(data_begin + begin, data_begin + end, dtype, shape[1:])
+        elif shape == [16]:
+            extra["codebook"] = key  # the W4A8 table: one per bank, loaded whole
+    return layers
+
+
+def load_drama3(path, second_device=None, split=0, experts_in_ram=False, expert_cache_gb=0.0, pin_experts=True,
+                experts_on_disk=False, ram_budget_gb=8.0):
+    if experts_on_disk:
+        return load_drama3_on_disk(path, second_device, split, expert_cache_gb, pin_experts, ram_budget_gb)
     state, metadata = comfy.utils.load_torch_file(path, return_metadata=True)
     if not metadata or "drama3_config" not in metadata:
         raise ValueError(f"{os.path.basename(path)} is not a converted Drama 3 file (tools/convert.py model)")
@@ -144,6 +189,99 @@ def load_drama3(path, second_device=None, split=0, experts_in_ram=False, expert_
     logging.info("Drama 3: layers 0-%d on %s, layers %d-%d, head and tower on %s", first - 1, load_device, first,
                  config.text.num_hidden_layers - 1, second_device)
     return Drama3(model, patcher, line_head, second, second_patcher, experts)
+
+
+def load_drama3_on_disk(path, second_device, split, expert_cache_gb, pin_experts, ram_budget_gb):
+    """`experts="on disk"` without ever routing the expert tensors through RAM: the header gives the L3 FieldMaps,
+    only the non-expert tensors (~4 GB on the int8 file) are materialised, and the expert modules are replaced by
+    the tiered store's stand-ins before the state dict is applied (docs 3, risk 5; ADR-001 consequence 2)."""
+    header, data_begin = read_safetensors_header(path)
+    metadata = header.get("__metadata__")
+    if not metadata or "drama3_config" not in metadata:
+        raise ValueError(f"{os.path.basename(path)} is not a converted Drama 3 file (tools/convert.py model)")
+    config = parse_config(json.loads(metadata["drama3_config"]))
+    format = metadata.get("drama3_format")
+    config.fp8_experts = format == "fp8"
+    num_experts = config.num_experts
+    layers = expert_field_maps(header, data_begin, num_experts, format)
+    if len(layers) != config.text.num_hidden_layers:
+        raise ValueError(f"Drama 3: expected {config.text.num_hidden_layers} expert layers in the header, found {len(layers)}")
+    expert_bytes = sum(f.expert_bytes for banks in layers.values() for _, maps, _ in banks.values() for f in maps.values())
+    other_bytes = sum(e["data_offsets"][1] - e["data_offsets"][0] for k, e in header.items()
+                      if k != "__metadata__" and ".mlp.experts." not in k)
+    budget = int(ram_budget_gb * 1024 ** 3)
+    margin = 2 * other_bytes  # the loader's own assign-copy transient of the non-expert parts (docs 4)
+    avail = available_ram_bytes()
+    if avail is not None and avail < budget + margin:
+        raise ValueError(f"Drama 3: {ram_budget_gb} GB of expert hot set plus a {margin / 1024 ** 3:.1f} GB margin needs "
+                         f"more free RAM than this machine has ({avail / 1024 ** 3:.1f} GB free); lower ram_budget_gb.")
+    kind = {"int8_convrot": "int8", "w4a8": "w4", "w6a8": "w6", "fp8": "fp8"}.get(format)
+    experts = DiskBackedStore(int(expert_cache_gb * 1024 ** 3), pin_experts, budget)
+    layout = {"int8": "TensorWiseINT8Layout", "w4": "AsymW4A8Int8Layout", "w6": "AsymW4A8Int8Layout",
+              "fp8": "TensorCoreFP8E4M3Layout"}[kind]
+    with safetensors.safe_open(path, framework="pt", device="cpu") as handle:
+        line_head = (handle.get_tensor(LINE_HEAD_KEY) if LINE_HEAD_KEY in header
+                     else comfy.utils.load_torch_file(LINE_HEAD_PATH)["weight"])
+        state = {k: handle.get_tensor(k) for k in header
+                 if k != "__metadata__" and k != LINE_HEAD_KEY and ".mlp.experts." not in k}
+        load_device = comfy.model_management.get_torch_device()
+        offload_device = comfy.model_management.unet_offload_device()
+        operations = comfy.ops.pick_operations(torch.bfloat16, torch.bfloat16, load_device=load_device,
+                                               model_config=_OpsConfig({"mixed_ops": True}))
+        model = Drama3Model(config, device=offload_device, dtype=torch.bfloat16, operations=operations)
+        comfy.model_management.archive_model_dtypes(model)
+        patcher = comfy.model_patcher.CoreModelPatcher(model, load_device=load_device, offload_device=offload_device)
+        for index, layer in enumerate(model.model.layers):
+            banks = layers[index]
+            banks_spec, maps, shared_keys = [], [], {}
+            for name in ("gate_up_proj", "down_proj"):
+                spec, bank_maps, extra = banks[name]
+                banks_spec.append(spec)
+                maps.append(bank_maps)
+                for field, key in extra.items():
+                    shared_keys[field] = handle.get_tensor(key)
+            first = maps[0]["_qdata" if kind != "fp8" else "weight"]
+            rows, cols = first.expert_shape[0], first.expert_shape[-1]
+            params = expert_params(kind, layout, num_experts, rows, cols, banks_spec, shared_keys, torch.bfloat16)
+            experts.add_disk(path, kind, num_experts, layout, params, dict(shared_keys), banks_spec, maps)
+    result = model.load_state_dict(state, strict=False, assign=patcher.is_dynamic())
+    del state
+    if result.unexpected_keys or result.missing_keys:
+        raise ValueError(f"Drama 3 checkpoint keys: unexpected {result.unexpected_keys[:6]}, missing {result.missing_keys[:6]}")
+    model.model.embed_tokens = HostEmbedding(model.model.embed_tokens)
+    model.evictable = []
+    if not pin_experts:
+        logging.warning("Drama 3: experts unpinned, so the kernels cannot read them: decode copies each expert from "
+                        "the disk instead, and voice_guidance and lines_at_once stay off.")
+    logging.info("Drama 3: experts on disk (%.1f GiB of expert data, %.2f MiB per expert), hot set %s GB pinned.",
+                 expert_bytes / 1024 ** 3, expert_bytes / len(layers) / num_experts / 1024 ** 2, ram_budget_gb)
+    if second_device is None:
+        return Drama3(model, patcher, line_head, experts=experts)
+    first = split or auto_split(model, load_device, second_device)
+    second = SecondGPU(model, first)
+    second_patcher = comfy.model_patcher.CoreModelPatcher(second, load_device=second_device, offload_device=offload_device)
+    logging.info("Drama 3: layers 0-%d on %s, layers %d-%d, head and tower on %s", first - 1, load_device, first,
+                 config.text.num_hidden_layers - 1, second_device)
+    return Drama3(model, patcher, line_head, second, second_patcher, experts)
+
+
+def expert_params(kind, layout, num_experts, rows, cols, banks_spec, shared, dtype):
+    """A `Params` template per layer bank: its tensor fields are replaced by the arena slices when a weight is
+    rebuilt (`DiskBank.weight`), so the template only has to carry the scalars and the right shape."""
+    import dataclasses
+    from comfy_kitchen.tensor import get_layout_class
+    cls = get_layout_class(layout)
+    orig = (num_experts * rows, cols)
+    tensors = {name: torch.zeros(spec[0], *spec[1], dtype=spec[2]) for name, spec in banks_spec[0].items() if name != "codebook"}
+    fields = dict(orig_dtype=dtype, orig_shape=orig)
+    if kind == "int8":
+        fields.update(convrot=True, convrot_groupsize=256)
+    elif kind in ("w4", "w6"):
+        fields.update(group_size=16, convrot_groupsize=256)
+    fields.update(tensors)
+    if kind == "w4" and "codebook" in shared:
+        fields["codebook"] = shared["codebook"]
+    return cls.Params(**{f.name: fields[f.name] for f in dataclasses.fields(cls) if f.name in fields})
 
 
 class Codec:
