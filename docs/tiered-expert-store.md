@@ -284,12 +284,25 @@ This fork carries the tiered store as a *local customization surface*; before ea
 upstream changes (pre-registered at the design phase so the施工 commit messages can tag
 `[local-delta]`):
 
-- `drama3/offload.py` — tier store (new classes; existing classes touched only by the hot-table
-  plumbing in `session`/`between_steps`/`report`).
-- `drama3/kernels.py` — `hot` indirection in 5 NVRTC kernels + launcher args (highest rebase
-  friction: upstream edits to SOURCE land in the same regions).
-- `drama3/loader.py` — `ram_budget_gb` + `add_disk` wiring + expert-key popping.
-- `nodes.py` — combo option + new input + tooltips.
+Register as landed by 施工 (TK-D3-FORK-2, branch `feat/tiered-expert-store`; counts are the
+`cb44d7c..HEAD` diff stat, hunk counts per file):
+
+- `drama3/offload.py` — +414/-28 lines, 13 hunks. New: `available_ram_bytes`, `FieldMap`,
+  `DTYPE_BY_SAFETENSORS`, `LayerArena`, `DiskBank`, `DiskBackedStore`. Existing classes touched
+  only by hot-table plumbing: `ExpertStore` hooks (`wanted_bytes`/`hot_table`/`sync_free_ok`/
+  `lookup_banks`/`stage_for_prefill`/`begin_session`/`end_session`/`report_tiers`, `tiered` flag),
+  `session`, `forward`, `decode`, `prefill_kernels`, and `quantized_gemv`/`quantized_grouped`/
+  `grouped_experts` pass `hot=`. Landed deviations from this register: L2 full is a fixed cache
+  (no LRU eviction mid-step — `used`/`clock` kept for a later LRU), `gemv_fp8`/`grouped_fp8`
+  kernels unmodified (on disk refuses FP8 files), tiered-without-CPU-side turns `sync_free` off.
+- `drama3/kernels.py` — +66/-34 lines, 12 hunks. `hot`/`tiered` (+`l2_reads`) in 5 NVRTC kernels
+  (`resolve_experts`, `gemv_int8`, `gemv_codes`, `grouped_int8`, `grouped_codes`) + launcher args
+  and `_dummy` (highest rebase friction: upstream edits to SOURCE land in the same regions).
+- `drama3/loader.py` — +152/-2 lines, 4 hunks. `read_safetensors_header`, `expert_field_maps`,
+  `load_drama3_on_disk` (selective `safe_open`, RAM hard check, fp8 refusal, `comfy_quant` skip),
+  `expert_params`; `load_drama3` takes `experts_on_disk`/`ram_budget_gb`.
+- `nodes.py` — +12/-5 lines, 2 hunks. `experts` combo "on disk" + `ram_budget_gb` input + tooltips.
+- `drama3/model.py`, `drama3/generate.py` — zero changes as designed.
 - `docs/tiered-expert-store.md`, `docs/adr-001-tiered-expert-backing.md` — this pair.
 
 Convention: local commits stay confined to these files; anything else is an upstream-shaped change
