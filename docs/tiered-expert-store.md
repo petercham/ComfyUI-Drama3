@@ -134,3 +134,89 @@ sequential stage is legal; the int8 CPU split is unchanged and keeps covering th
   and `lines_at_once` gating on `sync_free` — all unchanged.
 - `second_gpu`/`split_layer`: orthogonal. L2/L3 are host-side and device-agnostic; L1 stays one
   `SlotPool` on the session device as today.
+
+## 2. L3 backing: how a cold expert is read from disk
+
+The converted file is `.safetensors`: each tensor is one contiguous, page-aligned byte range, and
+each expert bank is one tensor per layer per field (`model.layers.N.mlp.experts.gate_up_proj.weight`
+= `[E*2I, K]` int8, `.weight_scale` = `[E*2I]` fp32, and likewise for `down_proj`; W4A8 adds
+`weight_s_rel`/`weight_s_channel`/`weight_codebook`, FP8 uses `weight`+`weight_scale_inv`). Expert
+`e` of a bank field is therefore the byte range
+`[start(F) + e * rows(F) * stride(F), + rows(F) * stride(F))` — a single ~3.5 MB contiguous read.
+Three candidate backings:
+
+**A. mmap the safetensors (`safetensors.safe_open(..., framework="pt")` + slice, or `mmap` module).**
+Pros: zero copy through the page cache on repeat reads; simple addressing. Cons on this host:
+Windows' standby/modified-page behaviour means an evicted page of a *cold* mmap region faults back
+in on the next read, and with a 64 GB neighbour compressing available RAM the OS can evict much of
+a 36 GB mapping between takes — the miss cost becomes uncontrolled random-fault latency, invisible
+to the store's own accounting. Worse, PyTorch tensors from a mmap keep the mapping alive; releasing
+requires care. `comfy.utils.load_torch_file` already has a `DISABLE_MMAP` escape hatch, signalling
+the ecosystem's stance on Windows mmap.
+
+**B. Explicit positional reads over an independent descriptor (pread via `os.pread`/overlapped IO
+into a fixed pinned staging arena).** Pros: read volume is *explicit and metered* — the store counts
+every byte, so bandwidth/miss telemetry is first-class (the acceptance measures need exactly this);
+the staging arena is a fixed set of pinned slots (reused), so it never grows RAM under pressure and
+feeds `cudaMemcpyAsync`-style H2D without touching the page cache. Reads bypass the page cache only
+in the sense that the OS may still cache them — but the store never *depends* on it. Cons: manual
+offset bookkeeping (one `FieldMap` parsed from the safetensors header at load, trivial); one copy
+(page cache -> staging) which we pay into pinned memory anyway.
+
+**C. Startup prefetch of a bounded prefix into L2.** Not a backing, a warming policy: orthogonal to
+A/B and useful in both (read the first pass's routing profile or simply layer-major fill of the
+budget). Adopt as an option over B, default on for the first generation only if cheap (a single
+sequential pass over the first `ram_budget_gb` worth of the file, ~seconds on NVMe at ~3 GB/s).
+
+**Decision: B** (metered pread into fixed pinned staging slots), with C as the default warming
+policy over it. A is rejected for this host's profile; the FieldMap abstraction keeps A a possible
+later swap (the store's L3 interface is `read(layer, field, expert) -> bytes into slot`).
+
+Windows/pinned interaction notes,照登:
+- Pinned memory on Windows is `VirtualLock`-backed and bounded by the process' locked-memory quota;
+  today's full pin of 36 GB is at/over that quota on common setups, which is a second reason B's
+  fixed arena is safer than growing pins. `ram_budget_gb` must stay well under (avail RAM − headroom);
+  the loader hard check becomes `avail >= ram_budget_gb + margin` (margin covers the loader's own
+  transient state-dict copy of the *non-expert* parts, ~4 GB for the int8 file: the expert tensors
+  are popped before the model is built — see 3).
+- The CUDA pinned staging arena must be allocated with `pin_memory=True` on the same device context
+  as today's `pinned()` helper; copies into it (`tensor.copy_`) are the same pattern the existing
+  loader already uses.
+- Sequential pread of a 3.5 MB expert is 2-3 page faults if cached, a few hundred µs on NVMe cold;
+  at 40 layers x ≤8 misses/step this fits inside the CPU-side budget the code already models
+  (`PCIE_BYTES_PER_US`, `CPU_EXPERT_US`) once L2 absorbs the hot set.
+
+## 3. Change surface (file x function)
+
+Estimated diff ~500-700 lines total (design-phase estimate, to be re-checked on the施工 ticket).
+
+| File | What changes | Est. |
+|---|---|---|
+| `drama3/offload.py` | New `DiskBackedStore(ExpertStore)` subclass (or a mode inside `ExpertStore`): `add_disk`, L2 arena alloc (`L2Arena` per layer: pinned tensors of `k` slots + device `hot` table), `ensure_hot`, staging arena + reader thread, eviction batch in `between_steps`, extended `report`. `pinned()`/`kernel_bank`/kernels wrappers unchanged. | ~250 |
+| `drama3/kernels.py` | NVRTC sources: `resolve_experts` gains `const int* hot` and pre-resolves L2 misses (code 2 / host path signal); `gemv_int8`/`gemv_fp8`/`gemv_codes`/`grouped_*` replace `id * N * K` with `s = hot[id]; s >= 0 ? arena + s * ... : <unchanged slot math>` (fp8/codes fill path writes slot as today). Python launchers add the `hot`/arena arg pairs. | ~80 |
+| `drama3/loader.py` | `load_drama3`: new `ram_budget_gb` param; for `experts="on disk"`: open the file's safetensors header, pop expert keys from the state dict *before* building the model (the state read stays as today, but expert tensors are dropped right after their FieldMap is recorded; the model then never allocates the expert banks — `add_disk` replaces the modules), `ExpertStore(..., ram_budget_bytes=...)`, availability check `psutil`-free via `ctypes GlobalMemoryStatusEx`. | ~90 |
+| `nodes.py` | `experts` combo gains `"on disk"`; new `ram_budget_gb` Float input (advanced=False); tooltips; validation (budget ≥ one expert pair; ≤ avail; `in VRAM` unchanged). | ~40 |
+| `drama3/model.py` | untouched (the `OffloadedExperts` stand-in is already the swap point). | 0 |
+| `drama3/generate.py` | untouched except it already calls `between_steps()`/`after_layer` — the tier store reuses those hooks. If the store needs a pre-step settle, hook inside `between_steps`. | 0-10 |
+
+Risks (登记, each needs a test on the施工 ticket):
+1. **CUDA-graph pinned-address stability.** Decode graphs record the *addresses* of the bank fields
+   (`host_fields` pointers passed at capture). The L2 arena tensors must be allocated once per
+   session (or load), never reallocated on resize; eviction/fill only changes *contents* and the
+   `hot` table values. `SlotPool` already lives per-session with fixed fields — same discipline.
+   A bank that was whole-pinned today and becomes an arena changes nothing about capture, but any
+   "shrink arena to save RAM mid-session" idea is forbidden; arena size is fixed at load.
+2. **`hot` table read by kernels at fixed address across sessions.** Allocate it once in the store
+   (like `CpuSide` buffers), copy values in at session start and in `between_steps`.
+3. **CPU-side double read**: a cold expert is CPU-run from the staging copy while its L2 fill reads
+   the same range again; acceptable (one extra 3.5 MB read the same step), noted for telemetry.
+4. **Consistency with `repeatable_takes`**: the tier path changes *which* experts are cold, not the
+   arithmetic; with `repeatable=True` the CPU side is off, so the disk path in decode runs only
+   through host-lookup decode for non-int8 — deterministic per format as today.
+5. **Loader transient memory**: ensure expert tensors are released (`del`/pop) before
+   `load_state_dict`, or the disk mode still spikes at ~2x file size during load and the point is
+   lost on the 20 GB host. This is the single biggest施工 trap; call it out in the ticket.
+6. **FP8 banks on disk**: `FP8HostBank` flattens `[E, rows, cols]` into rows; offsets map the same
+   way (one tensor per layer/field), and the fp8 decode path is not sync-free anyway — host-lookup
+   covers it; kernels' fp8 indirect table is optional (can keep direct `id * N * K` for fp8 while
+   L2 arena holds full banks in the same flattened layout — decide at施工, low stakes).
