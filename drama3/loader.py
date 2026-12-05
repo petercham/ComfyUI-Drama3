@@ -248,7 +248,7 @@ def load_drama3_on_disk(path, second_device, split, expert_cache_gb, pin_experts
             first = maps[0]["_qdata" if kind != "fp8" else "weight"]
             rows, cols = first.expert_shape[0], first.expert_shape[-1]
             params = expert_params(kind, layout, num_experts, rows, cols, banks_spec, shared_keys, torch.bfloat16)
-            experts.add_disk(path, kind, num_experts, layout, params, dict(shared_keys), banks_spec, maps)
+            layer.mlp.experts = experts.add_disk(path, kind, num_experts, layout, params, dict(shared_keys), banks_spec, maps)
     result = model.load_state_dict(state, strict=False, assign=patcher.is_dynamic())
     del state
     if result.unexpected_keys or result.missing_keys:
