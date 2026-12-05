@@ -114,10 +114,11 @@ extern "C" __global__ void __launch_bounds__(1024) resolve_experts(const long lo
     int slot = table[key];
     slot_of[threadIdx.x] = slot >= 0 ? slot : -1;
     // 3: a CPU expert that may reserve a slot, 4: a missed expert not yet given to the GPU or the CPU
-    if (slot >= 0) fill[threadIdx.x] = 0;
-    else if (tiered && slot == -1 && hot[(int)ids[threadIdx.x]] < 0) fill[threadIdx.x] = cpu ? 4 : 2;  // cold: host, never an inline fill
-    else if (!cpu) fill[threadIdx.x] = 1;
-    else fill[threadIdx.x] = slot == -1 ? 4 : 2;
+    // cold_flag marks an expert in neither tier (disk-only): line 138's remap of code 4 must never pick 1 or 3 for it
+    if (slot >= 0) fill[threadIdx.x] = 0, cold_flag[threadIdx.x] = 0;
+    else if (tiered && slot == -1 && hot[(int)ids[threadIdx.x]] < 0) fill[threadIdx.x] = cpu ? 4 : 2, cold_flag[threadIdx.x] = 1;  // cold: host, never an inline fill
+    else if (!cpu) fill[threadIdx.x] = 1, cold_flag[threadIdx.x] = 0;
+    else fill[threadIdx.x] = slot == -1 ? 4 : 2, cold_flag[threadIdx.x] = 0;
     // the store's own L2 meter: an L1 miss the arena can answer is an L2 read (the table is per layer, indexed by id)
     if (tiered && slot < 0 && hot[(int)ids[threadIdx.x]] >= 0) atomicAdd(l2_reads + (int)ids[threadIdx.x], 1);
   }
