@@ -220,3 +220,77 @@ Risks (登记, each needs a test on the施工 ticket):
    way (one tensor per layer/field), and the fp8 decode path is not sync-free anyway — host-lookup
    covers it; kernels' fp8 indirect table is optional (can keep direct `id * N * K` for fp8 while
    L2 arena holds full banks in the same flattened layout — decide at施工, low stakes).
+
+## 4. Input surface (Load Drama 3)
+
+```
+experts:  ["in RAM", "in VRAM", "on disk"]      default unchanged ("in RAM")
+    "on disk": experts resident on SSD (L3), a bounded pinned RAM hot set (L2),
+               and the VRAM slot cache (L1). For machines that cannot hold the
+               file in RAM; needs an NVMe-class disk for good throughput.
+ram_budget_gb: Float, default 8.0, min 0.0, max 256.0, step 0.5
+    RAM held pinned for the expert hot set when experts are "on disk"; 0 runs
+    the VRAM cache directly over the disk (works, slower). The load refuses a
+    budget above free RAM minus a margin and says so.
+expert_cache_gb: unchanged (L1).
+pin_experts: unchanged; with "on disk" it selects whether L2 exists at all
+    (off => host-lookup decode over the disk; the arena is only worth pinning).
+```
+
+Default `ram_budget_gb = 8.0`: on the reference host (avail ~20 GB) it leaves ~12 GB headroom for
+ComfyUI itself, the loader transient, and the neighbour; 8 GB covers ~2,200 of 10,240 experts
+(~21%), which is a meaningful hot set if the 8/256 routing is skewed, and degrades to
+"fixed-cache-plus-CPU" if it is near-uniform (the design must and does survive L2=0).
+
+Hard constraint change at load: today the effective requirement is
+`avail >= file size` (full pin); with "on disk" it becomes `avail >= ram_budget_gb + margin`,
+margin = non-expert model bytes x 2 (the assign-copy transient) ≈ 8 GB worst case on the int8
+file's ~4 GB non-expert remainder — measured on the施工 ticket and the constant tuned there.
+
+Interaction with `expert_cache_gb = 0` (auto): unchanged — L1 sizes to free VRAM at generation
+start; L2 is fixed at load and does not chase VRAM. `second_gpu` semantics untouched (the combo's
+"experts in VRAM (or split over two GPUs)" tooltip stays under `"in VRAM"`).
+
+Host-20003 note (this deployment): the sibling ComfyUI instance keeps a ~64 GB model resident;
+`"on disk"` is the intended mode there, `"in RAM"` stays arithmetically excluded, and this is a
+usage choice, not a code special-case.
+
+## 5. Acceptance hooks (QA steady-state profile)
+
+Judgement is throughput + jitter under a concurrent neighbour, not a load-time boolean. The QA
+fixture (task #111) records, per generation over a fixed multi-line script:
+
+- **Per-step latency histogram** (frame decode ms, p50/p95/max) — pass band: p95 within 2x of the
+  same machine's full-pin L1-only baseline at equal `expert_cache_gb`; max bounded (no unbounded
+  disk-stall outliers). On the reference host no full-pin baseline exists (arithmetic exclusion),
+  so the band is against the L1⊂L3 (`ram_budget_gb=0`) run and against published 4090 numbers
+  (29-35 ms/frame with the CPU side).
+- **Disk read bandwidth and volume**: store's own meter (`report()` line: L3 reads, bytes, MB/s)
+  cross-checked against `Typeperf`/proc read counters; expectation: volume drops to a steady floor
+  after warmup (first pass), floor consistent with miss rate x expert bytes.
+- **Miss rates**: L1 hit%, L2 hit%, L3 read% per layer and aggregate — the routing-distribution
+  question (skewed vs near-uniform) is *answered* by this number, not assumed.
+- **Interference run**: generation while the basalt-class neighbour holds its resident weight —
+  the mode must complete without OOM and with p95 inside the band; the L1-only boolean gate is
+  explicitly *not* the verdict.
+- **Regression**: `in RAM` workflows byte-identical to baseline for a fixed seed (behavior code for
+  that path unchanged), and `repeatable_takes` determinism holds per format.
+
+## 6. Upstream rebase convention (local customization register)
+
+This fork carries the tiered store as a *local customization surface*; before each rebase onto
+`upstream/main`, the register below lists the files whose local deltas must be re-verified against
+upstream changes (pre-registered at the design phase so the施工 commit messages can tag
+`[local-delta]`):
+
+- `drama3/offload.py` — tier store (new classes; existing classes touched only by the hot-table
+  plumbing in `session`/`between_steps`/`report`).
+- `drama3/kernels.py` — `hot` indirection in 5 NVRTC kernels + launcher args (highest rebase
+  friction: upstream edits to SOURCE land in the same regions).
+- `drama3/loader.py` — `ram_budget_gb` + `add_disk` wiring + expert-key popping.
+- `nodes.py` — combo option + new input + tooltips.
+- `docs/tiered-expert-store.md`, `docs/adr-001-tiered-expert-backing.md` — this pair.
+
+Convention: local commits stay confined to these files; anything else is an upstream-shaped change
+and should be proposed upstream first. Rebase = replay the register as one squashed feature branch
+per release if upstream churns `kernels.py`.
