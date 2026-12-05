@@ -272,19 +272,24 @@ def load_drama3_on_disk(path, second_device, split, expert_cache_gb, pin_experts
 
 def expert_params(kind, layout, num_experts, rows, cols, banks_spec, shared, dtype):
     """A `Params` template per layer bank: its tensor fields are replaced by the arena slices when a weight is
-    rebuilt (`DiskBank.weight`), so the template only has to carry the scalars and the right shape."""
+    rebuilt (`DiskBank.weight`), so the template only has to carry the scalars and the right shape. comfy_kitchen
+    validates a Params against its own `orig_shape` in `__post_init__`, so the template carries one expert's shape
+    and its fields' slices - the same shapes `weight` re-validates the rebuilt Params with."""
     import dataclasses
     from comfy_kitchen.tensor import get_layout_class
     cls = get_layout_class(layout)
-    orig = (num_experts * rows, cols)
+    # `cols` is the bank field's column count in the file: sub-byte formats pack, so the logical K comfy_kitchen
+    # validates against is wider - the same 8/bits ratio offload.py's kernel gate reads back
+    cols = cols * 8 // {"int8": 8, "w4": 4, "w6": 6}[kind]
+    orig = (rows, cols)
     tensors = {}
     for name, spec in banks_spec[0].items():
         if name == "codebook":
             continue
-        dtype = spec[2]
-        if kind in ("w4", "w6") and name == "scale" and dtype == torch.uint8:
-            dtype = torch.float8_e4m3fn  # the group scales ride the file as bytes, the Params wants the fp8 view
-        tensors[name] = torch.zeros(spec[0], *spec[1], dtype=dtype)
+        field_dtype = spec[2]
+        if kind in ("w4", "w6") and name == "scale" and field_dtype == torch.uint8:
+            field_dtype = torch.float8_e4m3fn  # the group scales ride the file as bytes, the Params wants the fp8 view
+        tensors[name] = torch.zeros(spec[0], *spec[1], dtype=field_dtype)
     fields = dict(orig_dtype=dtype, orig_shape=orig)
     if kind == "int8":
         fields.update(convrot=True, convrot_groupsize=256)
