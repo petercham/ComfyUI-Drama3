@@ -259,7 +259,7 @@ def load_drama3_on_disk(path, second_device, split, expert_cache_gb, pin_experts
         logging.warning("Drama 3: experts unpinned, so the kernels cannot read them: decode copies each expert from "
                         "the disk instead, and voice_guidance and lines_at_once stay off.")
     logging.info("Drama 3: experts on disk (%.1f GiB of expert data, %.2f MiB per expert), hot set %s GB pinned.",
-                 expert_bytes / 1024 ** 3, expert_bytes / len(layers) / num_experts / 1024 ** 2, ram_budget_gb)
+                 expert_bytes * num_experts / 1024 ** 3, expert_bytes / len(layers) / num_experts / 1024 ** 2, ram_budget_gb)
     if second_device is None:
         return Drama3(model, patcher, line_head, experts=experts)
     first = split or auto_split(model, load_device, second_device)
