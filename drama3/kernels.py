@@ -79,6 +79,9 @@ extern "C" __global__ void weighted_sum(const float* parts, const float* weights
 // every `half_life` passes (score, as of step `at`, counted in layers: pass * layers + layer). A cached expert keeps its
 // slot; a missed one takes the slot of the cached expert with the lowest count, or a free one, never one this layer used
 // nor one being copied in. table holds a key's slot, -1, or -2 - slot while its slot is being copied in (pending).
+// With `tiered`, `hot` maps each expert to its slot in the pinned RAM arena the GEMVs read a missed expert from, -1 when
+// it is disk-only: such an expert cannot go to the GPU (never plan code 1), only to the CPU (code 2) or a reservation
+// (code 3) the host fills between steps.
 // Without `cpu`, the GEMVs read a missed expert from host memory and fill its slot (plan code 1). With `cpu`, the most
 // used of them do so too (their number set by `share`), running on the GPU while the CPU runs the others (code 2); of those, the ones
 // used `admit` times or more (the most used first) reserve a slot for the host to copy them into, while budget[0] (the
@@ -89,8 +92,8 @@ extern "C" __global__ void __launch_bounds__(1024) resolve_experts(const long lo
                                                                    int* at, int* pending, int count, int* clock,
                                                                    int* budget, int* plan, int* reads, int* step,
                                                                    const float* share, double half_life, int cpu,
-                                                                   double admit) {
-  __shared__ int slot_of[32], fill[32], best_index[32];
+                                                                   double admit, const int* hot, int tiered, int* l2_uses) {
+  __shared__ int slot_of[32], fill[32], best_index[32], cold_flag[32];
   __shared__ float best_value[32], uses[32];
   __shared__ int now;
   int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
@@ -111,7 +114,12 @@ extern "C" __global__ void __launch_bounds__(1024) resolve_experts(const long lo
     int slot = table[key];
     slot_of[threadIdx.x] = slot >= 0 ? slot : -1;
     // 3: a CPU expert that may reserve a slot, 4: a missed expert not yet given to the GPU or the CPU
-    fill[threadIdx.x] = slot >= 0 ? 0 : !cpu ? 1 : slot == -1 ? 4 : 2;
+    if (slot >= 0) fill[threadIdx.x] = 0;
+    else if (tiered && hot[(int)ids[threadIdx.x]] < 0) fill[threadIdx.x] = cpu ? 4 : 2;  // cold: host, never an inline fill
+    else fill[threadIdx.x] = !cpu ? 1 : slot == -1 ? 4 : 2;
+    cold_flag[threadIdx.x] = tiered && slot < 0 && hot[(int)ids[threadIdx.x]] < 0;
+    // the store's own L2 meter: an L1 miss that the arena can answer is an L2 read
+    if (tiered && slot < 0 && hot[(int)ids[threadIdx.x]] >= 0) atomicAdd(l2_uses + key, 1);
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -125,7 +133,9 @@ extern "C" __global__ void __launch_bounds__(1024) resolve_experts(const long lo
     // the split that finishes first: share = cpu / (cpu + pcie) per expert, rounded towards the CPU by half a GPU expert
     int gpu = (int)(misses * share[0] + 0.5f * (1.0f - share[0]));
     for (int e = 0; e < k; e++)
-      if (fill[e] == 4) fill[e] = ahead[e] < gpu ? 1 : uses[e] >= (float)admit ? 3 : 2;
+      // a cold expert (in neither tier) cannot be filled inline: it goes to the CPU, or to a reservation the host
+      // stages and copies in between steps
+      if (fill[e] == 4) fill[e] = ahead[e] < gpu && !cold_flag[e] ? 1 : uses[e] >= (float)admit && !cold_flag[e] ? 3 : 2;
     // the `allowed` most used of the CPU's keep their reservation
     int allowed = min(budget[0], budget[1]);
     for (int e = 0; e < k; e++) {
@@ -275,14 +285,19 @@ __device__ __forceinline__ float dot16(int4 q, const float4* x) {
 // from host memory and copied into their slot; those left to the CPU give zeros. With `late`, only those run (read from
 // host memory) and only if the host was late (took_over); everything else gives zeros. Grid (N / ROWS_PER_BLOCK, k),
 // block 256, shared memory 4 K bytes.
+// With `tiered`, `host_*` is the pinned RAM arena and `hot[expert]` gives its slot: a missed expert is read from
+// hot[expert] * N * K, never expert * N * K. A cold expert (hot < 0) has no arena slot: only in `late`, where it
+// contributes zeros (its result comes from the CPU next step, once staged), it would read the arena.
 extern "C" __global__ void __launch_bounds__(256) gemv_int8(const float* x, int x_rows, const long long* ids,
                                                             const int* plan, const int* took_over, int late,
                                                             signed char* slot_w, float* slot_s,
                                                             const signed char* host_w, const float* host_s, float* out,
-                                                            int N, int K) {
+                                                            int N, int K, const int* hot, int tiered) {
   extern __shared__ float4 xf[];
   int e = blockIdx.y, xr = x_rows == 1 ? 0 : e, code = plan[2 * e + 1];
-  if (late ? code != 2 || !took_over[0] : code == 2) {
+  long long id = ids[e];
+  int s = tiered ? hot[id] : (int)id;
+  if (late ? code != 2 || !took_over[0] || (tiered && s < 0) : code == 2) {
     if (threadIdx.x < ROWS_PER_BLOCK) out[(long long)e * N + blockIdx.x * ROWS_PER_BLOCK + threadIdx.x] = 0.0f;
     return;
   }
@@ -290,9 +305,8 @@ extern "C" __global__ void __launch_bounds__(256) gemv_int8(const float* x, int 
   for (int i = threadIdx.x; i < K / 4; i += blockDim.x) xf[i] = x_src[i];
   __syncthreads();
   int slot = plan[2 * e], fill = code == 1 && slot >= 0;
-  long long id = ids[e];
-  const signed char* w = code ? host_w + id * N * K : slot_w + (long long)slot * N * K;
-  const float* s = code ? host_s + id * N : slot_s + (long long)slot * N;
+  const signed char* w = code ? host_w + (long long)s * N * K : slot_w + (long long)slot * N * K;
+  const float* s_host = code ? host_s + (long long)s * N : slot_s + (long long)slot * N;
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   for (int r = 0; r < ROWS_PER_WARP; r++) {
     int n = blockIdx.x * ROWS_PER_BLOCK + warp * ROWS_PER_WARP + r;
@@ -306,7 +320,7 @@ extern "C" __global__ void __launch_bounds__(256) gemv_int8(const float* x, int 
     }
     acc = warp_sum(acc);
     if (lane == 0) {
-      float row_scale = s[n];
+      float row_scale = s_host[n];
       out[(long long)e * N + n] = acc * row_scale;
       if (fill) slot_s[(long long)slot * N + n] = row_scale;
     }
@@ -368,12 +382,14 @@ extern "C" __global__ void __launch_bounds__(256) gemv_fp8(const float* x, int x
 // block 256; K <= 2048.
 extern "C" __global__ void __launch_bounds__(256) grouped_int8(const float* x, const int* groups, signed char* slot_w,
                                                                float* slot_s, const signed char* host_w,
-                                                               const float* host_s, float* out, int N, int K) {
+                                                               const float* host_s, float* out, int N, int K,
+                                                               const int* hot, int tiered) {
   const int* group = groups + 5 * blockIdx.y;
   int expert = group[0], slot = group[1], fill = group[2], first = group[3], rows = group[4];
   bool host = slot < 0 || fill;
-  const signed char* w = host ? host_w + (long long)expert * N * K : slot_w + (long long)slot * N * K;
-  const float* s = host ? host_s + (long long)expert * N : slot_s + (long long)slot * N;
+  int s = tiered ? hot[expert] : expert;  // with `tiered` the host fields are the pinned RAM arena (see gemv_int8)
+  const signed char* w = host ? host_w + (long long)s * N * K : slot_w + (long long)slot * N * K;
+  const float* sc = host ? host_s + (long long)s * N : slot_s + (long long)slot * N;
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, vectors = K / 16;
   for (int r = 0; r < ROWS_PER_WARP; r++) {
     int n = blockIdx.x * ROWS_PER_BLOCK + warp * ROWS_PER_WARP + r;
@@ -389,7 +405,7 @@ extern "C" __global__ void __launch_bounds__(256) grouped_int8(const float* x, c
         if (fill) dst[v] = wv[i];
       }
     }
-    float row_scale = s[n];
+    float row_scale = sc[n];
     if (fill && lane == 0) slot_s[(long long)slot * N + n] = row_scale;
     for (int t = first; t < first + rows; t++) {
       const float4* x_row = (const float4*)(x + (long long)t * K);
@@ -499,7 +515,7 @@ extern "C" __global__ void __launch_bounds__(256) gemv_codes(const float* x, int
                                                              unsigned char* slot_r, float* slot_c,
                                                              const unsigned char* host_w, const unsigned char* host_r,
                                                              const float* host_c, const float* codebook, int bits,
-                                                             float* out, int N, int K) {
+                                                             float* out, int N, int K, const int* hot, int tiered) {
   extern __shared__ float4 xf[];
   __shared__ float lut[16];
   int e = blockIdx.y, xr = x_rows == 1 ? 0 : e;
@@ -509,9 +525,10 @@ extern "C" __global__ void __launch_bounds__(256) gemv_codes(const float* x, int
   __syncthreads();
   int slot = plan[2 * e], host = plan[2 * e + 1], fill = host && slot >= 0, row_bytes = K * bits / 8, groups = K / 16;
   long long id = ids[e];
-  const unsigned char* w = host ? host_w + id * N * row_bytes : slot_w + (long long)slot * N * row_bytes;
-  const unsigned char* r = host ? host_r + id * N * groups : slot_r + (long long)slot * N * groups;
-  const float* c = host ? host_c + id * N : slot_c + (long long)slot * N;
+  long long s = tiered ? hot[id] : id;  // see gemv_int8: with `tiered` the host fields are the arena
+  const unsigned char* w = host ? host_w + s * N * row_bytes : slot_w + (long long)slot * N * row_bytes;
+  const unsigned char* r = host ? host_r + s * N * groups : slot_r + (long long)slot * N * groups;
+  const float* c = host ? host_c + s * N : slot_c + (long long)slot * N;
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   for (int k = 0; k < ROWS_PER_WARP; k++) {
     int n = blockIdx.x * ROWS_PER_BLOCK + warp * ROWS_PER_WARP + k;
@@ -541,7 +558,7 @@ extern "C" __global__ void __launch_bounds__(256) grouped_codes(const float* x, 
                                                                 float* slot_c, const unsigned char* host_w,
                                                                 const unsigned char* host_r, const float* host_c,
                                                                 const float* codebook, int bits, float* out, int N,
-                                                                int K) {
+                                                                int K, const int* hot, int tiered) {
   __shared__ float lut[16];
   if (bits == 4 && threadIdx.x < 16) lut[threadIdx.x] = codebook[threadIdx.x];
   __syncthreads();
@@ -549,9 +566,10 @@ extern "C" __global__ void __launch_bounds__(256) grouped_codes(const float* x, 
   int expert = group[0], slot = group[1], fill = group[2], first = group[3], rows = group[4];
   int row_bytes = K * bits / 8, scale_groups = K / 16, vectors = K / 16;
   bool host = slot < 0 || fill;
-  const unsigned char* w = host ? host_w + (long long)expert * N * row_bytes : slot_w + (long long)slot * N * row_bytes;
-  const unsigned char* r = host ? host_r + (long long)expert * N * scale_groups : slot_r + (long long)slot * N * scale_groups;
-  const float* c = host ? host_c + (long long)expert * N : slot_c + (long long)slot * N;
+  long long s = tiered ? hot[expert] : expert;  // see gemv_int8
+  const unsigned char* w = host ? host_w + s * N * row_bytes : slot_w + (long long)slot * N * row_bytes;
+  const unsigned char* r = host ? host_r + s * N * scale_groups : slot_r + (long long)slot * N * scale_groups;
+  const float* c = host ? host_c + s * N : slot_c + (long long)slot * N;
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   for (int k = 0; k < ROWS_PER_WARP; k++) {
     int n = blockIdx.x * ROWS_PER_BLOCK + warp * ROWS_PER_WARP + k;
@@ -615,13 +633,21 @@ def available(device):
     return True
 
 
+@functools.cache
+def _dummy(device):
+    """A fixed int32 pointer for `hot` when the store has no L2 arena (the kernels never read it when tiered is 0)."""
+    return torch.zeros(1, dtype=torch.int32, device=device)
+
+
 def resolve(ids, layer, layers, num_experts, half_life, cpu, admit, table, owner, score, at, pending, clock, budget, reads, step,
-            share):
-    """plan [k, 2] int32 for the row's experts `ids` [k] (int64) of `layer`; see resolve_experts."""
+            share, hot=None):
+    """plan [k, 2] int32 for the row's experts `ids` [k] (int64) of `layer`; see resolve_experts.
+    `hot`: the layer's pinned-RAM-arena table (int32 [num_experts]) when the store is tiered; None otherwise."""
     plan = torch.empty((ids.shape[0], 2), dtype=torch.int32, device=ids.device)
     _launch("resolve_experts", ids.device, (1, 1, 1), (1024, 1, 1),
             [ids, ids.shape[0], layer, layers, num_experts, table, owner, score, at, pending, owner.shape[0], clock, budget,
-             plan, reads, step, share, float(half_life), int(cpu), float(admit)])
+             plan, reads, step, share, float(half_life), int(cpu), float(admit),
+             _dummy(ids.device) if hot is None else hot, int(hot is not None), reads])
     return plan
 
 
@@ -661,13 +687,15 @@ def weighted_sum(parts, weights):
     return out
 
 
-def gemv_int8(x, ids, plan, took_over, late, slot_fields, host_fields, n):
-    """[k, n] float32: each expert's int8 rows against x [1 or k, K] (float32, rotated); fields are {"_qdata", "scale"}."""
+def gemv_int8(x, ids, plan, took_over, late, slot_fields, host_fields, n, hot=None):
+    """[k, n] float32: each expert's int8 rows against x [1 or k, K] (float32, rotated); fields are {"_qdata", "scale"}.
+    `hot`: the layer's arena table when the store is tiered (see gemv_int8); None reads host_fields by expert id."""
     k, width = ids.shape[0], x.shape[1]
     out = torch.empty((k, n), dtype=torch.float32, device=x.device)
     _launch("gemv_int8", x.device, (n // ROWS_PER_BLOCK, k, 1), (256, 1, 1),
             [x, x.shape[0], ids, plan, took_over, int(late), slot_fields["_qdata"], slot_fields["scale"],
-             host_fields["_qdata"], host_fields["scale"], out, n, width], shared_mem=4 * width)
+             host_fields["_qdata"], host_fields["scale"], out, n, width,
+             _dummy(x.device) if hot is None else hot, int(hot is not None)], shared_mem=4 * width)
     return out
 
 
@@ -681,13 +709,13 @@ def gemv_fp8(x, ids, plan, slot_fields, host_fields, n):
     return out
 
 
-def grouped_int8(x, groups, slot_fields, host_fields, n):
+def grouped_int8(x, groups, slot_fields, host_fields, n, hot=None):
     """[rows, n] float32 for x's rows (float32, rotated, sorted by expert) through their experts; groups [g, 5] int32 as
-    grouped_int8. Rows outside every group are left unset."""
+    grouped_int8. Rows outside every group are left unset. `hot`: the layer's arena table when tiered."""
     out = torch.empty((x.shape[0], n), dtype=torch.float32, device=x.device)
     _launch("grouped_int8", x.device, (n // ROWS_PER_BLOCK, groups.shape[0], 1), (256, 1, 1),
             [x, groups, slot_fields["_qdata"], slot_fields["scale"], host_fields["_qdata"], host_fields["scale"], out, n,
-             x.shape[1]])
+             x.shape[1], _dummy(x.device) if hot is None else hot, int(hot is not None)])
     return out
 
 
@@ -700,15 +728,17 @@ def grouped_fp8(x, groups, slot_fields, host_fields, n):
     return out
 
 
-def gemv_codes(x, ids, plan, slot_fields, host_fields, codebook, bits, n):
-    """gemv_int8 for W4A8/W6A8 banks; fields are {"_qdata", "scale" (e4m3), "s_channel"}, codebook [16] at 4 bits."""
+def gemv_codes(x, ids, plan, slot_fields, host_fields, codebook, bits, n, hot=None):
+    """gemv_int8 for W4A8/W6A8 banks; fields are {"_qdata", "scale" (e4m3), "s_channel"}, codebook [16] at 4 bits.
+    `hot`: the layer's arena table when tiered."""
     k, width = ids.shape[0], x.shape[1]
     if codebook is None:
         codebook = host_fields["s_channel"]  # never read at 6 bits; the launcher needs a pointer
     out = torch.empty((k, n), dtype=torch.float32, device=x.device)
     _launch("gemv_codes", x.device, (n // ROWS_PER_BLOCK, k, 1), (256, 1, 1),
             [x, x.shape[0], ids, plan, slot_fields["_qdata"], slot_fields["scale"], slot_fields["s_channel"],
-             host_fields["_qdata"], host_fields["scale"], host_fields["s_channel"], codebook, bits, out, n, width],
+             host_fields["_qdata"], host_fields["scale"], host_fields["s_channel"], codebook, bits, out, n, width,
+             _dummy(x.device) if hot is None else hot, int(hot is not None)],
             shared_mem=4 * width)
     return out
 
